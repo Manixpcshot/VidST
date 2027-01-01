@@ -57,6 +57,46 @@ const THEMES: { id: ThemeId; label: string; hint: string; swatch: string[] }[] =
 ];
 
 const FPS_CHOICES = [24, 30, 60, 120];
+/**
+ * The output resolutions offered for a given capture size, as OBS offers them: the scales of
+ * the canvas, bottoming out at 1280 wide, plus "same as the capture" for the unscaled case.
+ * Keeping the scale factors means a 16:10 laptop panel offers 16:10 outputs instead of a
+ * 1080p that would stretch it.
+ */
+function resolutionChoices(base: { width: number; height: number }) {
+  const choices: { label: string; width: number; height: number }[] = [
+    { label: "Same as the capture", width: 0, height: 0 },
+  ];
+  const baseWidth = base.width > 0 ? base.width : 1920;
+  const baseHeight = base.height > 0 ? base.height : 1080;
+  const baseLabel = `${baseWidth} × ${baseHeight}`;
+
+  for (const scale of [1, 0.75, 0.5, 0.25]) {
+    const width = Math.round((baseWidth * scale) / 2) * 2;
+    const height = Math.round((baseHeight * scale) / 2) * 2;
+    if (width < 64 || height < 64) continue;
+    if (width < 1280) continue;
+    choices.push({
+      label: `${width} × ${height}${scale === 1 ? ` (native, ${baseLabel})` : ` (${scale * 100}%)`}`,
+      width,
+      height,
+    });
+  }
+
+  // A few stock sizes as well, so a 4K panel can still record 1080p.
+  for (const [width, height] of [
+    [3840, 2160],
+    [2560, 1440],
+    [1920, 1080],
+    [1280, 720],
+  ] as const) {
+    if (choices.some((c) => c.width === width && c.height === height)) continue;
+    choices.push({ label: `${width} × ${height}`, width, height });
+  }
+
+  return choices;
+}
+
 const QUALITY_CHOICES = [
   { label: "Low", bitrate: 3_000_000 },
   { label: "Medium", bitrate: 6_000_000 },
@@ -75,6 +115,8 @@ const initialSettings: RecordSettings = {
   monitorIndex: 0,
   windowHandle: 0,
   fps: 30,
+  outputWidth: 0,
+  outputHeight: 0,
   videoBitrate: 12_000_000,
   audioBitrate: 192_000,
   systemAudio: true,
@@ -515,8 +557,9 @@ export function App() {
     isDesktop && !busy && (settings.target !== "window" || settings.windowHandle !== 0);
 
   const activeMonitor = monitors.find((m) => m.index === settings.monitorIndex);
-  const captureSize = stats
-    ? { width: stats.videoWidth, height: stats.videoHeight }
+  // What the capture itself delivers (OBS's base canvas): the display's or window's own size.
+  const baseSize = stats
+    ? { width: stats.canvasWidth, height: stats.canvasHeight }
     : {
         width: settings.target === "window"
           ? windows.find((w) => w.handle === settings.windowHandle)?.width ?? 0
@@ -525,6 +568,12 @@ export function App() {
           ? windows.find((w) => w.handle === settings.windowHandle)?.height ?? 0
           : activeMonitor?.height ?? 0,
       };
+  // What the file is written at: the requested output size, or the base size when it follows
+  // the capture. This is the number the UI shows, because it is the one the file has.
+  const captureSize =
+    settings.outputWidth >= 64 && settings.outputHeight >= 64
+      ? { width: settings.outputWidth, height: settings.outputHeight }
+      : baseSize;
 
   return (
     <div className="app-aurora flex h-full flex-col bg-obs-window text-obs-text">
@@ -586,6 +635,8 @@ export function App() {
               onRunUpdateCheck={runUpdateCheck}
               onInstall={beginInstall}
               onOpenUpdater={() => setUpdaterOpen(true)}
+              captureSize={captureSize}
+              baseSize={baseSize}
             />
           </main>
         )}
@@ -806,6 +857,11 @@ function Studio(props: {
           bitrate={settings.videoBitrate}
           elapsedMs={elapsedMs}
           stats={stats}
+          outputAspect={
+            settings.outputWidth >= 64 && settings.outputHeight >= 64
+              ? settings.outputWidth / settings.outputHeight
+              : undefined
+          }
         />
 
         {error ? <ErrorBanner message={error} /> : null}
@@ -968,6 +1024,7 @@ function PreviewDock({
   bitrate,
   elapsedMs,
   stats,
+  outputAspect,
 }: {
   frame: PreviewFrame | null;
   error: string | null;
@@ -982,6 +1039,8 @@ function PreviewDock({
   bitrate: number;
   elapsedMs: number;
   stats: RecordStats | null;
+  /** Output aspect (width / height) when the file is scaled away from the capture. */
+  outputAspect?: number;
 }) {
   return (
     <section className="dock min-h-0 flex-1">
@@ -1015,7 +1074,7 @@ function PreviewDock({
         <div className="canvas-grid pointer-events-none absolute inset-0" />
 
         {enabled && frame ? (
-          <PreviewCanvas frame={frame} />
+          <PreviewCanvas frame={frame} aspect={outputAspect} />
         ) : (
           <div className="relative z-10 flex flex-col items-center gap-2 text-center">
             <ImageIcon className="h-8 w-8 text-obs-muted" />
@@ -1070,7 +1129,14 @@ function PreviewDock({
  * meant building a multi-megabyte string and reconciling the tree on every frame, which is
  * exactly the stutter it should not cause; painting into a single canvas keeps the DOM still.
  */
-function PreviewCanvas({ frame }: { frame: PreviewFrame }) {
+function PreviewCanvas({
+  frame,
+  aspect,
+}: {
+  frame: PreviewFrame;
+  /** Output aspect (width / height), so the canvas shows the frame the file will have. */
+  aspect?: number;
+}) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latest = useRef<PreviewFrame | null>(null);
   const painting = useRef(false);
@@ -1102,13 +1168,24 @@ function PreviewCanvas({ frame }: { frame: PreviewFrame }) {
 
           const canvas = canvasRef.current;
           if (!canvas) continue;
-          if (canvas.width !== next.width || canvas.height !== next.height) {
-            canvas.width = next.width;
-            canvas.height = next.height;
+
+          // The canvas is the output frame: the same aspect the encoder writes, with the
+          // captured picture scaled to fill it — exactly what `scale_into` does on the Rust
+          // side, so the preview matches the file rather than the raw capture.
+          const shotWidth = aspect && aspect > 0 ? 1280 : next.width;
+          const shotHeight =
+            aspect && aspect > 0 ? Math.round(1280 / aspect) : next.height;
+          if (canvas.width !== shotWidth || canvas.height !== shotHeight) {
+            canvas.width = shotWidth;
+            canvas.height = shotHeight;
           }
           const ctx = canvas.getContext("2d", { alpha: false });
           if (!ctx) continue;
-          ctx.drawImage(image, 0, 0);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+          ctx.fillStyle = "#000";
+          ctx.fillRect(0, 0, shotWidth, shotHeight);
+          ctx.drawImage(image, 0, 0, shotWidth, shotHeight);
           painted.current = next.timestamp;
         }
       } finally {
@@ -1117,7 +1194,7 @@ function PreviewCanvas({ frame }: { frame: PreviewFrame }) {
     };
 
     paint();
-  }, [frame]);
+  }, [frame, aspect]);
 
   return (
     <canvas
@@ -1161,7 +1238,10 @@ function ControlBar({
         {!recording ? <span className="truncate text-obs-muted">· {targetLabel}</span> : null}
         {recording && stats ? (
           <span className="shrink-0 font-mono text-obs-muted">
-            {stats.videoWidth}×{stats.videoHeight}
+            {stats.canvasWidth}×{stats.canvasHeight}
+            {stats.canvasWidth !== stats.videoWidth || stats.canvasHeight !== stats.videoHeight
+              ? ` → ${stats.videoWidth}×${stats.videoHeight}`
+              : ""}
           </span>
         ) : null}
       </div>
@@ -1542,6 +1622,8 @@ function SettingsTab({
   onRunUpdateCheck,
   onInstall,
   onOpenUpdater,
+  captureSize,
+  baseSize,
 }: {
   info: AppInfo | null;
   theme: ThemeId;
@@ -1558,6 +1640,10 @@ function SettingsTab({
   onRunUpdateCheck: () => void;
   onInstall: () => void;
   onOpenUpdater: () => void;
+  /** Size the capture delivers, shown next to the output resolution. */
+  captureSize: { width: number; height: number };
+  /** The capture's own size, which the output resolution scales from. */
+  baseSize: { width: number; height: number };
 }) {
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-2">
@@ -1596,6 +1682,28 @@ function SettingsTab({
           <span>Video</span>
         </div>
         <div className="dock-body flex flex-col gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="label">Output resolution</span>
+            <select
+              className="select"
+              value={`${settings.outputWidth}x${settings.outputHeight}`}
+              onChange={(e) => {
+                const [width, height] = e.target.value.split("x").map(Number);
+                patch({ outputWidth: width, outputHeight: height });
+              }}
+            >
+              {resolutionChoices(baseSize).map((r) => (
+                <option key={`${r.width}x${r.height}`} value={`${r.width}x${r.height}`}>
+                  {r.label}
+                </option>
+              ))}
+            </select>
+            <span className="text-[11px] leading-tight text-obs-dim">
+              {settings.outputWidth >= 64 && settings.outputHeight >= 64
+                ? `The file is written at ${settings.outputWidth} × ${settings.outputHeight}, scaled from the capture's ${baseSize.width} × ${baseSize.height}.`
+                : "The file is written at the capture's own size, unscaled."}
+            </span>
+          </label>
           <div className="grid grid-cols-2 gap-2">
             <label className="flex flex-col gap-1">
               <span className="label">Frame rate</span>

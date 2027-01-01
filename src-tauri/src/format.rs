@@ -68,6 +68,13 @@ pub struct RecordSettings {
     pub window_handle: i64,
     /// Target frames per second.
     pub fps: u32,
+    /// Output width in pixels. 0 (or an unusable value) records the capture's own size, which is
+    /// what OBS calls the base canvas: whatever the display or window is, unscaled.
+    #[serde(default)]
+    pub output_width: u32,
+    /// Output height in pixels; 0 records the capture's own size.
+    #[serde(default)]
+    pub output_height: u32,
     /// Target video bitrate in bits per second.
     pub video_bitrate: u32,
     /// Target audio bitrate in bits per second.
@@ -112,6 +119,8 @@ impl Default for RecordSettings {
             monitor_index: 0,
             window_handle: 0,
             fps: 30,
+            output_width: 0,
+            output_height: 0,
             video_bitrate: 8_000_000,
             audio_bitrate: 192_000,
             system_audio: true,
@@ -172,8 +181,12 @@ pub struct RecordStats {
     pub output_bytes: u64,
     /// Combined peak of all audio channels, for the status bar meter.
     pub audio_peak: f32,
+    /// Size of the video track — the output size, which is what the file has.
     pub video_width: u32,
     pub video_height: u32,
+    /// Size the capture delivers, before scaling (OBS's base canvas).
+    pub canvas_width: u32,
+    pub canvas_height: u32,
     /// Per-channel mixer state, desktop audio first, then microphone.
     pub channels: Vec<MixerChannelState>,
 }

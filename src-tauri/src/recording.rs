@@ -95,9 +95,16 @@ pub fn list_windows() -> Vec<WindowInfo> {
 struct Shared {
     /// The newest captured frame, waiting to be encoded.
     latest: Mutex<Option<FrameBuffer>>,
-    /// Video size in encoder pixels (always even).
+    /// Size of the captured canvas, in even pixels: what Windows delivered, before any scaling.
+    /// This is OBS's "Base (Canvas) Resolution".
     width: AtomicU64,
     height: AtomicU64,
+    /// Size the encoder was configured with, after the output scaling. This is what the file's
+    /// video track is; the pipeline scales each frame into it, so the recording is the size the
+    /// user asked for instead of whatever the display happened to be (a 150 % scaled laptop
+    /// panel used to record at 2560×1600 whether that was wanted or not).
+    output_width: AtomicU64,
+    output_height: AtomicU64,
     /// Frames handed to the encoder.
     encoded: AtomicU64,
     /// Frames the pipeline had to skip because the machine fell behind.
@@ -129,6 +136,8 @@ impl Shared {
             latest: Mutex::new(None),
             width: AtomicU64::new(0),
             height: AtomicU64::new(0),
+            output_width: AtomicU64::new(0),
+            output_height: AtomicU64::new(0),
             encoded: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             running: AtomicBool::new(true),
@@ -172,6 +181,18 @@ impl Shared {
         (
             self.width.load(Ordering::Relaxed) as u32,
             self.height.load(Ordering::Relaxed) as u32,
+        )
+    }
+
+    fn set_output_size(&self, width: u32, height: u32) {
+        self.output_width.store(width as u64, Ordering::Relaxed);
+        self.output_height.store(height as u64, Ordering::Relaxed);
+    }
+
+    fn output_size(&self) -> (u32, u32) {
+        (
+            self.output_width.load(Ordering::Relaxed) as u32,
+            self.output_height.load(Ordering::Relaxed) as u32,
         )
     }
 }
@@ -255,10 +276,11 @@ impl Recorder {
             audio_rx,
         );
 
-        // Wait briefly for the first frame, so a broken capture surfaces in the UI instead of
-        // silently producing an empty file.
+        // Wait briefly for the first frame and the encoder, so a broken capture surfaces in the
+        // UI instead of silently producing an empty file, and so the size the file will have is
+        // already known when this returns.
         let deadline = Instant::now() + Duration::from_secs(5);
-        while shared.video_size().0 == 0 && Instant::now() < deadline {
+        while (shared.video_size().0 == 0 || shared.output_size().0 == 0) && Instant::now() < deadline {
             if let Some(failure) = shared.failure.lock().clone() {
                 stop_threads(Some(control), pipeline, encoder.clone(), &shared);
                 return Err(failure);
@@ -266,7 +288,7 @@ impl Recorder {
             thread::sleep(Duration::from_millis(25));
         }
 
-        if shared.video_size().0 == 0 {
+        if shared.video_size().0 == 0 || shared.output_size().0 == 0 {
             let failure = shared.failure.lock().clone().unwrap_or_else(|| {
                 "no frames arrived from the capture session: the screen may be protected, \
                  minimized, or blocked by Windows"
@@ -289,7 +311,8 @@ impl Recorder {
 
     /// Current recording statistics.
     pub fn stats(&self) -> RecordStats {
-        let (width, height) = self.shared.video_size();
+        let (width, height) = self.shared.output_size();
+        let (canvas_width, canvas_height) = self.shared.video_size();
         RecordStats {
             elapsed_ms: self.started.elapsed().as_millis() as u64,
             frames: self.shared.encoded.load(Ordering::Relaxed),
@@ -300,6 +323,8 @@ impl Recorder {
             audio_peak: self.shared.peak(),
             video_width: width,
             video_height: height,
+            canvas_width,
+            canvas_height,
             channels: Vec::new(),
         }
     }
@@ -483,18 +508,13 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(());
         }
 
-        // Only the first frame sets the video size; later frames must match or be cropped.
-        let first = self.flags.shared.video_size().0 == 0;
-        let out_width = if first {
-            even(width)
-        } else {
-            self.flags.shared.video_size().0
-        };
-        let out_height = if first {
-            even(height)
-        } else {
-            self.flags.shared.video_size().1
-        };
+        // Every frame is copied at *its own* size. Freezing the canvas at the first frame's size
+        // copied a resized window's rows with the wrong stride — the picture sheared and the
+        // bottom of it was cut off. The pipeline scales whatever arrives into the output size, so
+        // a window that resizes mid-recording now just gets scaled.
+        let out_width = even(width).max(2);
+        let out_height = even(height).max(2);
+        let first = self.flags.shared.video_size() != (out_width, out_height);
 
         let mut buffer = match frame.buffer() {
             Ok(buffer) => buffer,
@@ -519,11 +539,10 @@ impl GraphicsCaptureApiHandler for Handler {
             buffer
         };
 
-        // Copy the visible rows top-down here. Padding beyond the visible width
-        // (row_pitch > width * 4) is dropped, because the encoder is configured with exactly
-        // out_width × out_height and rejects any other size. The rows are reversed later, in
-        // `flip_vertical`, right before the frame goes to the encoder — that is the only place
-        // the bottom-up layout the buffer path needs actually matters.
+        // Copy the visible rows top-down here, dropping the padding beyond the visible width
+        // (`row_pitch > width * 4`). This is the capture's own size — the base canvas. The
+        // pipeline scales it into the output size and reverses the rows in `scale_into`, right
+        // before the frame goes to the encoder.
         for y in 0..out_height as usize {
             let start = y * row_pitch;
             let end = start + row_bytes;
@@ -596,16 +615,26 @@ fn spawn_pipeline(
             thread::sleep(Duration::from_millis(5));
         }
 
-        let (width, height) = shared.video_size();
-        let width = even(width).max(2);
-        let height = even(height).max(2);
-        if width < 64 || height < 64 {
+        // The captured canvas: what Windows actually delivers (OBS calls this the base canvas).
+        let (captured_width, captured_height) = shared.video_size();
+        let captured_width = even(captured_width).max(2);
+        let captured_height = even(captured_height).max(2);
+        if captured_width < 64 || captured_height < 64 {
             shared.fail(format!(
-                "the captured area is only {width}×{height} pixels: H.264 needs at least 64×64, \
-                 so pick a larger window or record the whole display"
+                "the captured area is only {captured_width}×{captured_height} pixels: H.264 needs \
+                 at least 64×64, so pick a larger window or record the whole display"
             ));
             return;
         }
+
+        // The output size (OBS calls this the scaled resolution). 0 means "same as the capture",
+        // which is the unscaled case. The video track is the size the user chose — not whatever
+        // the display is — and each frame is scaled into it below.
+        let (width, height) = output_size(
+            &settings,
+            captured_width,
+            captured_height,
+        );
         match create_encoder(&settings, width, height, fps) {
             Ok(new_encoder) => *encoder.lock() = Some(new_encoder),
             Err(e) => {
@@ -613,7 +642,8 @@ fn spawn_pipeline(
                 return;
             }
         }
-        shared.set_video_size(width, height);
+        shared.set_video_size(captured_width, captured_height);
+        shared.set_output_size(width, height);
 
         let frame_period = Duration::from_millis(1000 / fps as u64);
         // Frame timestamps come from the same wall clock the audio mixer follows, so the two
@@ -697,16 +727,20 @@ fn spawn_pipeline(
                 continue;
             };
 
-            // A buffer that does not match the configured stream would be rejected with
-            // E_INVALIDARG; drop and count it instead.
-            if frame.width != width || frame.height != height {
-                shared.dropped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-
+            // The frame is always scaled into the configured output size: that is what makes
+            // the file the resolution the user picked rather than the display's own, and it
+            // also means a capture that changes size cannot desync the encoder.
+            //
             // `send_frame_buffer` wants bottom-up rows: Media Foundation treats a buffer with
-            // no explicit stride as bottom-up, so top-down rows arrive upside down.
-            flip_vertical(&frame.pixels, width, height, &mut flip_scratch);
+            // no explicit stride as bottom-up, so the rows are written in reverse order.
+            scale_into(
+                &frame.pixels,
+                frame.width,
+                frame.height,
+                width,
+                height,
+                &mut flip_scratch,
+            );
 
             // 100 ns ticks since the first frame. Media Foundation drops a frame whose
             // timestamp repeats or goes backwards, so this must always advance.
@@ -727,16 +761,127 @@ fn spawn_pipeline(
     })
 }
 
-/// Reverses the rows of a top-down BGRA frame into `out`, in place of a per-row reorder.
-fn flip_vertical(pixels: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
-    let row_bytes = width as usize * 4;
-    out.resize(pixels.len(), 0);
-    for y in 0..height as usize {
-        let source_y = height as usize - 1 - y;
-        let start = source_y * row_bytes;
-        let end = start + row_bytes;
-        if end <= pixels.len() && y * row_bytes + row_bytes <= out.len() {
-            out[y * row_bytes..y * row_bytes + row_bytes].copy_from_slice(&pixels[start..end]);
+/// Decides the size of the video track.
+///
+/// An explicit request wins, rounded down to even (H.264 codes in 2×2 chroma blocks). With no
+/// request — or an unusable one — the capture's own size is used, which is the unscaled case.
+/// The width is kept even for the same reason; the aspect ratio is whatever the user asked for,
+/// exactly as OBS lets the output resolution differ from the canvas.
+fn output_size(settings: &RecordSettings, captured_width: u32, captured_height: u32) -> (u32, u32) {
+    let width = even(settings.output_width).max(2);
+    let height = even(settings.output_height).max(2);
+    if width >= 64 && height >= 64 {
+        (width, height)
+    } else {
+        (even(captured_width).max(2), even(captured_height).max(2))
+    }
+}
+
+/// Writes a top-down BGRA frame into `out` as bottom-up rows of `out_width` × `out_height`,
+/// scaling it to fill. Media Foundation reads a buffer with no explicit stride as bottom-up,
+/// which is why the rows land in reverse order here.
+///
+/// This is the downscale between OBS's canvas and its output. Each output pixel is the average
+/// of the source pixels it covers — the filter OBS calls "area", the right one for shrinking,
+/// because picking one pixel or interpolating four throws most of the source away and makes
+/// fine detail shimmer. The average is done in two passes (each source row is reduced across
+/// first, then those rows are averaged down) so a 4K → 1080p frame costs about one pass over
+/// the source rather than one pass per output pixel.
+fn scale_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    out_width: u32,
+    out_height: u32,
+    out: &mut Vec<u8>,
+) {
+    let row_bytes = out_width as usize * 4;
+    out.resize(row_bytes * out_height as usize, 0);
+    if width == 0 || height == 0 || out_width == 0 || out_height == 0 {
+        return;
+    }
+
+    // Anything past the pixels actually present is not read: the capture can change size under
+    // us, and a short buffer must not be read out of bounds.
+    let usable_rows = (pixels.len() / (width as usize * 4)).min(height as usize) as u32;
+    if usable_rows == 0 {
+        return;
+    }
+    let height = usable_rows;
+    let source_row = width as usize * 4;
+
+    // Same size in and out: a straight copy, in reverse row order. (A frame that arrived short
+    // is not an identity case: it has fewer rows than the output wants, so it goes through the
+    // averaging path and is stretched to fill.)
+    if width == out_width && height == out_height {
+        for y in 0..out_height as usize {
+            let source_start = y * source_row;
+            let target_start = (out_height as usize - 1 - y) * row_bytes;
+            out[target_start..target_start + row_bytes]
+                .copy_from_slice(&pixels[source_start..source_start + source_row]);
+        }
+        return;
+    }
+
+    // Fixed-point step from output to source: 16 fractional bits is plenty for any screen size.
+    // Each output pixel covers `x0..x1` of the source, and the edges are held inside the frame
+    // so the last column and row never read past it.
+    let step_x = ((width as u64) << 16) / out_width as u64;
+    let step_y = ((height as u64) << 16) / out_height as u64;
+
+    let mut spans_x: Vec<(usize, usize)> = Vec::with_capacity(out_width as usize);
+    for x in 0..out_width as usize {
+        let x0 = ((x as u64 * step_x) >> 16).min(width as u64 - 1) as usize;
+        let x1 = ((((x + 1) as u64 * step_x) >> 16) as usize)
+            .max(x0 + 1)
+            .min(width as usize);
+        spans_x.push((x0, x1));
+    }
+
+    // Row accumulators, reused for every output row.
+    let mut sums: Vec<u32> = vec![0; out_width as usize * 4];
+
+    for y in 0..out_height as usize {
+        let y0 = ((y as u64 * step_y) >> 16).min(height as u64 - 1) as usize;
+        let y1 = ((((y + 1) as u64 * step_y) >> 16) as usize)
+            .max(y0 + 1)
+            .min(height as usize);
+        let span_y = y1 - y0;
+
+        sums.fill(0);
+        for sy in y0..y1 {
+            let row = sy * source_row;
+            for (x, &(x0, x1)) in spans_x.iter().enumerate() {
+                let mut b = 0u32;
+                let mut g = 0u32;
+                let mut r = 0u32;
+                let mut a = 0u32;
+                for sx in x0..x1 {
+                    let index = row + sx * 4;
+                    b += pixels[index] as u32;
+                    g += pixels[index + 1] as u32;
+                    r += pixels[index + 2] as u32;
+                    a += pixels[index + 3] as u32;
+                }
+                let slot = x * 4;
+                sums[slot] += b;
+                sums[slot + 1] += g;
+                sums[slot + 2] += r;
+                sums[slot + 3] += a;
+            }
+        }
+
+        let target_start = (out_height as usize - 1 - y) * row_bytes;
+        for (x, &(x0, x1)) in spans_x.iter().enumerate() {
+            let count = (span_y * (x1 - x0)) as u32;
+            if count == 0 {
+                continue;
+            }
+            let slot = x * 4;
+            out[target_start + slot] = (sums[slot] / count) as u8;
+            out[target_start + slot + 1] = (sums[slot + 1] / count) as u8;
+            out[target_start + slot + 2] = (sums[slot + 2] / count) as u8;
+            out[target_start + slot + 3] = (sums[slot + 3] / count) as u8;
         }
     }
 }

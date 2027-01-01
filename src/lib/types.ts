@@ -5,6 +5,10 @@ export interface RecordSettings {
   monitorIndex: number;
   windowHandle: number;
   fps: number;
+  /** Output width in pixels; 0 records the capture's own size. */
+  outputWidth: number;
+  /** Output height in pixels; 0 records the capture's own size. */
+  outputHeight: number;
   videoBitrate: number;
   audioBitrate: number;
   systemAudio: boolean;
@@ -66,8 +70,12 @@ export interface RecordStats {
   droppedFrames: number;
   outputBytes: number;
   audioPeak: number;
+  /** Size of the video track (the output size). */
   videoWidth: number;
   videoHeight: number;
+  /** Size the capture delivers, before scaling. */
+  canvasWidth: number;
+  canvasHeight: number;
   channels: MixerChannelState[];
 }
 
