@@ -118,6 +118,22 @@ recording. Three threads keep that separate:
    why letting the packets decide the timing (as this used to) shortened the track and left a
    click at every packet boundary.
 
+The **resolution** follows OBS's two-step model, and getting it right is what makes the file the
+size you asked for:
+
+- The **base canvas** is whatever the capture delivers: a display's own size (which on a 150 %
+  scaled panel is a good deal larger than its logical size) or a window's.
+- The **output size** is what the video track is. Settings → Video offers the canvas's own
+  scales, kept in proportion so a 16:10 panel offers 16:10 outputs, plus the stock 4K / 1440p /
+  1080p / 720p sizes, and "same as the capture" for the unscaled case.
+- `scale_into` does the conversion with an area-average box filter in two separable passes —
+  the filter OBS calls "area", the right one for shrinking, at about one pass over the source
+  per frame. Equal sizes are a straight copy (merged with the bottom-up row reversal the encoder
+  needs), so the unscaled case costs nothing extra.
+- The capture callback copies each frame at **its own** size. It used to freeze the canvas at the
+  first frame and copy later frames with that stride, which sheared the picture and cut off its
+  bottom whenever a window was resized while recording.
+
 Two details of the buffer path are easy to get wrong and both corrupt the file:
 
 - The encoder has to be created with **exactly** the size the buffers will have. Media
