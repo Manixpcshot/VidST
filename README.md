@@ -25,6 +25,38 @@ and [ShareX](https://github.com/ShareX/ShareX).
 | `src-tauri/src/lib.rs` | Tauri commands, app state and the updater check |
 | `.github/workflows/release.yml` | Builds the Windows NSIS installer and publishes it with the update manifest |
 
+## Performance
+
+Three things in the capture path used to do the same work many times per second, which is what
+made the app feel heavy:
+
+- **The capture callback read a full frame on every Windows delivery.** That is up to ~120 Hz on
+  a moving screen, each read mapping a whole staging texture and copying megabytes. It now only
+  reads when the pacer is about to encode (a single `swap` on an `AtomicBool`), and otherwise
+  just notes that the screen changed. The row copy and the bottom-up flip moved along with it,
+  and the pixel buffer is recycled instead of allocated per frame.
+- **The preview ran at 8 fps and 960 px**, rebuilding a WIC encoder and allocating buffers per
+  frame, then pushing a base64 data URL through React so the whole tree reconciled. It now runs
+  at 5 fps / 640 px, reuses one encoder and its scratch buffers, and paints into a single
+  `<canvas>` outside React's render path. Settings → Performance turns it off entirely.
+- **The mixer was polled at 15 Hz unconditionally.** It now polls at 12.5 Hz only on the Studio
+  tab, only with a channel enabled, and skips the round trip while the window is hidden.
+
+## Themes
+
+`data-theme` on `<html>` swaps every colour token, so the whole shell re-skins without a
+component knowing. Three ship with the app, picked in **Settings → Appearance** and remembered
+between runs:
+
+| Theme | Look |
+| --- | --- |
+| **Aurora** | deep teal surfaces, emerald accent, cyan halo |
+| **Neon** | dark violet, fuchsia accent |
+| **Midnight** | quiet neutral dark, blue accent |
+
+Tokens are RGB triplets (`--c-window`, `--c-surface`, `--obs-blue`, …) so Tailwind's opacity
+modifiers keep working through them.
+
 ## Studio design (modelled on OBS)
 
 The shell follows the OBS Studio layout: sources down the left, the preview canvas in the
