@@ -508,26 +508,25 @@ impl GraphicsCaptureApiHandler for Handler {
         let row_pitch = buffer.row_pitch() as usize;
         let raw = buffer.as_raw_buffer();
         let row_bytes = out_width as usize * 4;
-        let mut pixels = Vec::with_capacity(row_bytes * out_height as usize);
+        let mut pixels = vec![0u8; row_bytes * out_height as usize];
+
+        // `send_frame_buffer` wants the rows bottom-to-top: Media Foundation treats a buffer
+        // with no explicit stride as bottom-up, so top-down rows arrive upside down. The
+        // captured frame is top-down, so the rows are written in reverse order here. Padding
+        // beyond the visible width (row_pitch > width * 4) is dropped, because the encoder is
+        // configured with exactly out_width × out_height and rejects any other size.
         for y in 0..out_height as usize {
-            let start = y * row_pitch;
+            let source_y = out_height as usize - 1 - y;
+            let start = source_y * row_pitch;
             let end = start + row_bytes;
+            let destination = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
             if end <= raw.len() {
-                pixels.extend_from_slice(&raw[start..end]);
-            } else {
-                pixels.resize(pixels.len() + row_bytes, 0);
+                destination.copy_from_slice(&raw[start..end]);
             }
         }
 
         if first {
-            self.flags
-                .shared
-                .width
-                .store(out_width as u64, Ordering::Relaxed);
-            self.flags
-                .shared
-                .height
-                .store(out_height as u64, Ordering::Relaxed);
+            self.flags.shared.set_video_size(out_width, out_height);
         }
 
         *self.flags.shared.latest.lock() = Some(FrameBuffer {
@@ -584,6 +583,13 @@ fn spawn_pipeline(
         let (width, height) = shared.video_size();
         let width = even(width).max(2);
         let height = even(height).max(2);
+        if width < 64 || height < 64 {
+            shared.fail(format!(
+                "the captured area is only {width}×{height} pixels: H.264 needs at least 64×64, \
+                 so pick a larger window or record the whole display"
+            ));
+            return;
+        }
         match create_encoder(&settings, width, height, fps) {
             Ok(new_encoder) => *encoder.lock() = Some(new_encoder),
             Err(e) => {
@@ -597,6 +603,11 @@ fn spawn_pipeline(
         // One frame step in 100 ns ticks, rounded so the clock never drifts.
         let ticks_per_frame = (10_000_000 / fps as u64).max(1);
         let mut last_frame_at = Instant::now();
+        // Audio is dribbled out in blocks at their own real-time pace. The AAC encoder stamps
+        // audio by sample count, so handing it a backlog at once would land those samples far
+        // earlier than they belong and flip the mix out of sync with the picture.
+        let block_period = Duration::from_millis(10);
+        let mut next_audio_block = Instant::now();
         let mut frame_ticks = 0u64;
         let mut last_frame: Option<FrameBuffer> = None;
 
@@ -613,11 +624,15 @@ fn spawn_pipeline(
                 return;
             }
 
-            // ---- audio: drain whatever is queued, then let the frame clock run ------------
-            if let Some(rx) = audio.as_ref() {
+            // ---- audio: send at most the block that is due, never get ahead of real time ----
+            if let (Some(rx), true) = (audio.as_ref(), Instant::now() >= next_audio_block) {
                 loop {
+                    if Instant::now() < next_audio_block {
+                        break;
+                    }
                     match rx.try_recv() {
                         Ok(samples) if !samples.is_empty() => {
+                            next_audio_block += block_period;
                             // Interleaved 16-bit little-endian, exactly what the encoder wants.
                             let mut bytes = Vec::with_capacity(samples.len() * 2);
                             let mut peak = 0.0f32;
@@ -639,10 +654,16 @@ fn spawn_pipeline(
                                 return;
                             }
                         }
-                        Ok(_) => {}
+                        Ok(_) => break,
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
+                }
+                // If the sound has fallen more than a quarter second behind (a stalled
+                // machine), skip ahead instead of trying to catch up.
+                let now = Instant::now();
+                if now.duration_since(next_audio_block) > Duration::from_millis(250) {
+                    next_audio_block = now;
                 }
             }
 
