@@ -117,8 +117,6 @@ export function App() {
   // False until the frame listener is actually registered, so the first session cannot start
   // and emit before anything is listening.
   const [listenersReady, setListenersReady] = useState(false);
-  // When the last frame arrived, so a session that silently stopped is noticed.
-  const lastFrameAtRef = useRef(0);
   const [previewEnabled, setPreviewEnabled] = useState(true);
   const [previewPaused, setPreviewPaused] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(() => {
@@ -237,7 +235,6 @@ export function App() {
     let disposed = false;
     let off: (() => void) | null = null;
     listen<PreviewFrame>("preview-frame", (event) => {
-      lastFrameAtRef.current = Date.now();
       setPreviewFrame(event.payload);
       setPreviewError(null);
     })
@@ -301,20 +298,15 @@ export function App() {
 
     // A preview session ends by itself when the captured window closes or the display layout
     // changes, and while the studio is open nothing else would start it again: the canvas then
-    // stays on its last picture for good. Retry on a slow timer, and only when no frames have
-    // arrived recently, so a healthy session is left alone.
+    // stays on its last picture for good. Only "the session is gone" is a reason to start a new
+    // one — a session that is alive but quiet is just a still screen, which produces no frames
+    // at all, and restarting it for that would flicker every few seconds.
     timer = window.setInterval(async () => {
       if (cancelled) return;
       try {
         const running = await api.previewRunning();
         if (cancelled) return;
-        const stale = Date.now() - lastFrameAtRef.current > 3000;
-        if (!running) {
-          await start();
-        } else if (stale) {
-          await api.stopPreview().catch(() => {});
-          await start();
-        }
+        if (!running) await start();
       } catch {
         // A failed probe is not worth reporting: the error path above reports real failures.
       }
