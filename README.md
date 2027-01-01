@@ -39,6 +39,11 @@ made the app feel heavy:
   frame, then pushing a base64 data URL through React so the whole tree reconciled. It now runs
   at 5 fps / 640 px, reuses one encoder and its scratch buffers, and paints into a single
   `<canvas>` outside React's render path. Settings → Performance turns it off entirely.
+- **The JPEG encode, the base64 pass and the event emit moved off the WinRT capture callback.**
+  `on_frame_arrived` is a WinRT event handler and must return quickly; encoding inside it
+  stalled the capture session, which is what made the preview freeze. The callback now only
+  copies the rows and hands them to a `preview-encode` worker thread, which keeps only the
+  newest frame.
 - **The mixer was polled at 15 Hz unconditionally.** It now polls at 12.5 Hz only on the Studio
   tab, only with a channel enabled, and skips the round trip while the window is hidden.
 
@@ -103,10 +108,15 @@ recording. Three threads keep that separate:
    frame with a monotonically increasing 100 ns timestamp (Media Foundation drops frames whose
    timestamps repeat or go backwards). When the machine falls behind it skips the frames that
    are already late and counts them in `droppedFrames` instead of bursting to catch up.
-3. **Audio thread** opens the endpoints, mixes them in exact 10 ms blocks and pushes them to
-   the pipeline through a bounded channel. A quiet desktop produces no loopback data at all,
-   so silence is manufactured after 40 ms — otherwise the AAC encoder, which stamps audio by
-   the number of samples it has received, would let the sound drift ahead of the video.
+3. **Audio is captured and mixed on separate threads.** Two capture threads (`audio-capture-*`)
+   only ever read packets from their endpoints and append the samples to a buffer; a mixer
+   thread (`audio-mixer`) follows the **recording clock** — every 10 ms it works out how many
+   frames should have been produced by now (`elapsed * 48 kHz`) and mixes exactly that many,
+   padding with silence where an input has not delivered. The number of samples sent *is* the
+   audio's clock, so the track always has the length the video has, no matter how irregular the
+   endpoints are. A loopback endpoint sends nothing at all while the desktop is quiet, which is
+   why letting the packets decide the timing (as this used to) shortened the track and left a
+   click at every packet boundary.
 
 Two details of the buffer path are easy to get wrong and both corrupt the file:
 
@@ -118,9 +128,29 @@ Two details of the buffer path are easy to get wrong and both corrupt the file:
   explicit stride as bottom-up, so the top-down rows a capture delivers must be written in
   reverse order, otherwise the recording plays upside down.
 
-Audio is handed over one 10 ms block at a time rather than in whatever bursts the endpoint
-produces, because the encoder stamps audio by sample count: a backlog submitted in one go lands
-far earlier than it belongs and slides the mix out of step with the picture.
+Four details make the mix listenable, all of them taken from the same design OBS and other
+open-source recorders use:
+
+- **A cushion, not a prediction.** Each input keeps about 10 ms
+  (`CUSHION`) in front of the mixer, so a packet that arrives a little late still lands inside
+  the block it belongs to instead of leaving silence in the middle of it. An input that ran dry
+  waits for a block plus a cushion again before it is mixed; a short sound that never fills a
+  block is mixed once nothing more comes.
+- **A limiter instead of a clip.** Two channels summing over full scale used to be clamped flat
+  (`clamp(-1.0, 1.0)`), which is audible as distortion. A shared stereo gain now catches the
+  peak, holds it for 50 ms and gives it back over about 200 ms, so the stereo image does not
+  shift.
+- **Clock drift is resampled, not dropped.** Once a second the unneeded delay is given back,
+  keeping a cushion, and if what is in hand keeps running out or growing — a device whose clock
+  is not quite the PC's — one frame per block (about 0.2 %) is resampled in, which is not heard.
+- **Capture reads everything the endpoint has ready**, polling the loopback (it delivers nothing
+  while silent) and waiting on the event handle for the microphone. The peak meters decay at
+  OBS's 11.76 dB/s, hold their peak for 1.2 s, and fall to zero after 50 ms with no packet — a
+  quiet loopback must not hold the last level forever.
+
+Video and audio share one wall clock: the mixer's sink is attached once the encoder exists and
+detached before the flush, and each frame is stamped with the elapsed recording time rather than
+a fixed step per frame, so the two tracks start and end together.
 
 Other decisions worth knowing:
 
