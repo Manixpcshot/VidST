@@ -20,10 +20,42 @@ and [ShareX](https://github.com/ShareX/ShareX).
 | Layer | What it does |
 | --- | --- |
 | `src/` | React + Tailwind UI rendered inside the Tauri WebView |
-| `src-tauri/src/recording.rs` | Screen/window capture via **Windows Graphics Capture** (`windows-capture`), fed into a hardware H.264/AAC encoder |
-| `src-tauri/src/audio.rs` | WASAPI capture of the system output and the default microphone, resampled and mixed to 48 kHz stereo PCM |
+| `src-tauri/src/recording.rs` | Screen/window capture via **Windows Graphics Capture** (`windows-capture`) and the recording pipeline |
+| `src-tauri/src/audio.rs` | WASAPI capture of the system output and the default microphone, mixed to 48 kHz stereo 16-bit PCM |
 | `src-tauri/src/lib.rs` | Tauri commands, app state and the updater check |
 | `.github/workflows/release.yml` | Builds the Windows NSIS installer and publishes it with the update manifest |
+
+## How the recording pipeline works
+
+Windows Graphics Capture only hands over a frame when the screen *changes*, and at whatever
+rate the compositor picks — roughly 120 Hz while something moves and nothing at all while the
+desktop is still. Feeding those frames straight into the encoder, as the obvious integration
+does, is why a naive build produces either no video or a video whose length does not match the
+recording. Three threads keep that separate:
+
+1. **Capture callback** (the WGC thread) copies each delivered frame into a plain BGRA buffer
+   and stores it as "the newest frame". It never touches the encoder, so an encoder hiccup
+   cannot stall the capture session.
+2. **Pipeline thread** owns the encoder and the frame clock. It emits exactly one frame every
+   `1/fps`, re-sending the newest buffer when the screen has not changed, and stamps each
+   frame with a monotonically increasing 100 ns timestamp (Media Foundation drops frames whose
+   timestamps repeat or go backwards). When the machine falls behind it skips the frames that
+   are already late and counts them in `droppedFrames` instead of bursting to catch up.
+3. **Audio thread** opens the endpoints, mixes them in exact 10 ms blocks and pushes them to
+   the pipeline through a bounded channel. A quiet desktop produces no loopback data at all,
+   so silence is manufactured after 40 ms — otherwise the AAC encoder, which stamps audio by
+   the number of samples it has received, would let the sound drift ahead of the video.
+
+Other decisions worth knowing:
+
+- `UnsupportedOptionPolicy::Skip` is set on the capture session. Removing the capture border
+  needs the `graphicsCapture` capability: the packaged installer has it, a build launched from
+  a terminal or on Windows 10 does not, and the capture API reports the difference as a hard
+  error.
+- Every command that touches COM, Direct3D or the encoder runs on a blocking thread
+  (`async` commands + `spawn_blocking`), so enumerating displays or starting a recording can
+  never freeze the window.
+- The icon is generated from `app-icon.png`, which must stay transparent around the glyph.
 
 ## Releases and auto-update
 
