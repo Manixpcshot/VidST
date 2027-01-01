@@ -27,11 +27,12 @@ use windows_capture::window::Window;
 
 use crate::format::CaptureTarget;
 
-/// How often a preview frame is produced. Fast enough to feel live, slow enough to cost
-/// nothing on a machine that is also encoding.
-const PREVIEW_FPS: u32 = 8;
+/// How often a preview frame is produced. The studio preview is a thumbnail, not a monitor:
+/// at 5 fps and 640 px it costs a fraction of what 8 fps at 960 px did, and it still feels
+/// live. The UI can pause it entirely from Settings.
+const PREVIEW_FPS: u32 = 5;
 /// Widest preview frame sent to the WebView. The UI scales it down anyway.
-const MAX_PREVIEW_WIDTH: u32 = 960;
+const MAX_PREVIEW_WIDTH: u32 = 640;
 
 /// Everything the preview threads share.
 struct Shared {
@@ -198,6 +199,11 @@ struct PreviewFlags {
 struct PreviewHandler {
     flags: PreviewFlags,
     last_sent: Instant,
+    /// Built once and reused: constructing the WIC encoder per frame is measurable work.
+    encoder: Option<ImageEncoder>,
+    /// Scratch buffers reused per frame instead of allocated fresh.
+    pixels: Vec<u8>,
+    scaled: Vec<u8>,
 }
 
 impl GraphicsCaptureApiHandler for PreviewHandler {
@@ -208,6 +214,9 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         Ok(Self {
             flags: ctx.flags,
             last_sent: Instant::now() - Duration::from_secs(1),
+            encoder: None,
+            pixels: Vec::new(),
+            scaled: Vec::new(),
         })
     }
 
@@ -244,26 +253,38 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         let row_pitch = buffer.row_pitch() as usize;
         let raw = buffer.as_raw_buffer();
         let row_bytes = width as usize * 4;
-        let mut pixels = vec![0u8; row_bytes * height as usize];
+        self.pixels.resize(row_bytes * height as usize, 0);
         for y in 0..height as usize {
             let start = y * row_pitch;
             let end = start + row_bytes;
             if end <= raw.len() {
-                pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&raw[start..end]);
+                self.pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&raw[start..end]);
             }
         }
 
         // Downscale before encoding so the WebView receives something small.
-        let (out_width, out_height, data) = downscale(&pixels, width, height, MAX_PREVIEW_WIDTH);
+        let (out_width, out_height) = downscale_into(
+            &self.pixels,
+            width,
+            height,
+            MAX_PREVIEW_WIDTH,
+            &mut self.scaled,
+        );
 
-        let encoder = match ImageEncoder::new(ImageFormat::Jpeg, ImageEncoderPixelFormat::Bgra8) {
-            Ok(encoder) => encoder,
-            Err(e) => {
-                self.flags.shared.fail(format!("preview encoder unavailable: {e}"));
-                return Ok(());
+        if self.encoder.is_none() {
+            match ImageEncoder::new(ImageFormat::Jpeg, ImageEncoderPixelFormat::Bgra8) {
+                Ok(encoder) => self.encoder = Some(encoder),
+                Err(e) => {
+                    self.flags.shared.fail(format!("preview encoder unavailable: {e}"));
+                    return Ok(());
+                }
             }
+        }
+        let Some(encoder) = self.encoder.as_ref() else {
+            return Ok(());
         };
-        match encoder.encode(&data, out_width, out_height) {
+
+        match encoder.encode(&self.scaled, out_width, out_height) {
             Ok(jpeg) => {
                 let payload = PreviewFrame {
                     width: out_width,
@@ -333,39 +354,53 @@ fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
-/// Box-filters the frame down to at most `max_width`, keeping the aspect ratio.
+/// Box-filters the frame down to at most `max_width`, keeping the aspect ratio, writing into
+/// `out` so no buffer is allocated per frame.
 ///
-/// A plain 2×2 average is enough here: the preview is a thumbnail, and it keeps the cost per
-/// frame far below the cost of the JPEG itself.
-fn downscale(pixels: &[u8], width: u32, height: u32, max_width: u32) -> (u32, u32, Vec<u8>) {
+/// The factor is chosen once and then applied uniformly, so a 4K display costs one pass over
+/// the pixels rather than one per output pixel.
+fn downscale_into(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    out: &mut Vec<u8>,
+) -> (u32, u32) {
     if width <= max_width {
-        return (width, height, pixels.to_vec());
+        out.clear();
+        out.extend_from_slice(pixels);
+        return (width, height);
     }
 
     let factor = (width + max_width - 1) / max_width;
     let out_width = (width / factor).max(1);
     let out_height = (height / factor).max(1);
-    let mut out = vec![0u8; out_width as usize * out_height as usize * 4];
+    out.resize(out_width as usize * out_height as usize * 4, 0);
 
-    for oy in 0..out_height {
-        for ox in 0..out_width {
+    for oy in 0..out_height as usize {
+        let sy0 = oy * factor as usize;
+        for ox in 0..out_width as usize {
+            let sx0 = ox * factor as usize;
+
             let mut sums = [0u32; 4];
             let mut count = 0u32;
-            for dy in 0..factor {
-                let sy = oy * factor + dy;
-                if sy >= height {
+            for dy in 0..factor as usize {
+                let sy = sy0 + dy;
+                if sy >= height as usize {
                     break;
                 }
-                for dx in 0..factor {
-                    let sx = ox * factor + dx;
-                    if sx >= width {
+                let row = sy * width as usize;
+                for dx in 0..factor as usize {
+                    let sx = sx0 + dx;
+                    if sx >= width as usize {
                         break;
                     }
-                    let index = ((sy * width + sx) * 4) as usize;
+                    let index = (row + sx) * 4;
                     if index + 3 < pixels.len() {
-                        for c in 0..4 {
-                            sums[c] += pixels[index + c] as u32;
-                        }
+                        sums[0] += pixels[index] as u32;
+                        sums[1] += pixels[index + 1] as u32;
+                        sums[2] += pixels[index + 2] as u32;
+                        sums[3] += pixels[index + 3] as u32;
                         count += 1;
                     }
                 }
@@ -373,12 +408,13 @@ fn downscale(pixels: &[u8], width: u32, height: u32, max_width: u32) -> (u32, u3
             if count == 0 {
                 continue;
             }
-            let out_index = ((oy * out_width + ox) * 4) as usize;
-            for c in 0..4 {
-                out[out_index + c] = (sums[c] / count) as u8;
-            }
+            let out_index = (oy * out_width as usize + ox) * 4;
+            out[out_index] = (sums[0] / count) as u8;
+            out[out_index + 1] = (sums[1] / count) as u8;
+            out[out_index + 2] = (sums[2] / count) as u8;
+            out[out_index + 3] = (sums[3] / count) as u8;
         }
     }
 
-    (out_width, out_height, out)
+    (out_width, out_height)
 }

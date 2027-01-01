@@ -104,8 +104,21 @@ struct Shared {
     dropped: AtomicU64,
     /// Set while a recording is running; the pipeline stops when it clears.
     running: AtomicBool,
+    /// True once the pipeline is about to encode a frame and wants the freshest pixels.
+    ///
+    /// Windows Graphics Capture delivers frames whenever the screen changes — up to ~120 Hz —
+    /// and `Frame::buffer()` maps a fresh staging texture every call. Reading and copying at
+    /// that rate burns CPU for frames that will be thrown away, so the callback only reads the
+    /// last frame delivered in each interval the pacer actually uses, and otherwise just notes
+    /// that the screen changed.
+    wants_frame: AtomicBool,
+    /// Set when the screen changed since the last read, so the pacer knows to read again.
+    dirty: AtomicBool,
     /// Smoothed peak of the audio being recorded, for the UI meter (0..1).
     audio_peak: AtomicU64,
+    /// A spare pixel buffer, recycled between frames so the capture callback does not
+    /// allocate a multi-megabyte Vec every time the screen moves.
+    scratch: Mutex<Option<Vec<u8>>>,
     /// The first error, reported to the UI and used to stop the threads.
     failure: Mutex<Option<String>>,
 }
@@ -119,6 +132,9 @@ impl Shared {
             encoded: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             running: AtomicBool::new(true),
+            wants_frame: AtomicBool::new(true),
+            dirty: AtomicBool::new(true),
+            scratch: Mutex::new(None),
             audio_peak: AtomicU64::new(0),
             failure: Mutex::new(None),
         }
@@ -458,6 +474,15 @@ impl GraphicsCaptureApiHandler for Handler {
             return Ok(());
         }
 
+        // Only read the pixels when the pacer is about to encode: on a moving screen this
+        // arrives at up to 120 Hz and each read maps a whole staging texture.
+        if !self.flags.shared.wants_frame.swap(false, Ordering::Relaxed) {
+            // Remember that the screen changed; the pacer will ask for the newest pixels on
+            // its next tick, which keeps the recording on time without copying every frame.
+            self.flags.shared.dirty.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+
         // Only the first frame sets the video size; later frames must match or be cropped.
         let first = self.flags.shared.video_size().0 == 0;
         let out_width = if first {
@@ -483,20 +508,27 @@ impl GraphicsCaptureApiHandler for Handler {
         let row_pitch = buffer.row_pitch() as usize;
         let raw = buffer.as_raw_buffer();
         let row_bytes = out_width as usize * 4;
-        let mut pixels = vec![0u8; row_bytes * out_height as usize];
+        let needed = row_bytes * out_height as usize;
 
-        // `send_frame_buffer` wants the rows bottom-to-top: Media Foundation treats a buffer
-        // with no explicit stride as bottom-up, so top-down rows arrive upside down. The
-        // captured frame is top-down, so the rows are written in reverse order here. Padding
-        // beyond the visible width (row_pitch > width * 4) is dropped, because the encoder is
-        // configured with exactly out_width × out_height and rejects any other size.
+        // Reuse the buffer from the previous frame: allocating (and zeroing) several
+        // megabytes per frame is measurable CPU when the screen is moving.
+        let mut pixels = {
+            let mut slot = self.flags.shared.scratch.lock();
+            let mut buffer = slot.take().unwrap_or_default();
+            buffer.resize(needed, 0);
+            buffer
+        };
+
+        // Copy the visible rows top-down here. Padding beyond the visible width
+        // (row_pitch > width * 4) is dropped, because the encoder is configured with exactly
+        // out_width × out_height and rejects any other size. The rows are reversed later, in
+        // `flip_vertical`, right before the frame goes to the encoder — that is the only place
+        // the bottom-up layout the buffer path needs actually matters.
         for y in 0..out_height as usize {
-            let source_y = out_height as usize - 1 - y;
-            let start = source_y * row_pitch;
+            let start = y * row_pitch;
             let end = start + row_bytes;
-            let destination = &mut pixels[y * row_bytes..(y + 1) * row_bytes];
             if end <= raw.len() {
-                destination.copy_from_slice(&raw[start..end]);
+                pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&raw[start..end]);
             }
         }
 
@@ -504,11 +536,20 @@ impl GraphicsCaptureApiHandler for Handler {
             self.flags.shared.set_video_size(out_width, out_height);
         }
 
-        *self.flags.shared.latest.lock() = Some(FrameBuffer {
-            width: out_width,
-            height: out_height,
-            pixels,
-        });
+        // Swap the freshest pixels in and keep the previous buffer for reuse. Both happen
+        // under one lock so the pacer can never take a frame that is half written.
+        {
+            let mut latest = self.flags.shared.latest.lock();
+            if let Some(previous) = latest.take() {
+                *self.flags.shared.scratch.lock() = Some(previous.pixels);
+            }
+            *latest = Some(FrameBuffer {
+                width: out_width,
+                height: out_height,
+                pixels,
+            });
+        }
+        self.flags.shared.dirty.store(false, Ordering::Relaxed);
         Ok(())
     }
 
@@ -585,6 +626,8 @@ fn spawn_pipeline(
         let mut next_audio_block = Instant::now();
         let mut frame_ticks = 0u64;
         let mut last_frame: Option<FrameBuffer> = None;
+        // Reused output buffer for the vertical flip, so each encoded frame does not allocate.
+        let mut flip_scratch: Vec<u8> = Vec::new();
 
         // The encoder lives on this thread for the whole recording, so video and audio never
         // race for it. The mutex stays held until the recording ends, which is safe because no
@@ -657,6 +700,9 @@ fn spawn_pipeline(
             }
             last_frame_at = Instant::now();
 
+            // Ask the capture callback for fresh pixels on this tick. It is a swap, not a
+            // lock: if a frame was already read, the pacer just reuses the last one.
+            shared.wants_frame.store(true, Ordering::Relaxed);
             if let Some(frame) = shared.latest.lock().take() {
                 last_frame = Some(frame);
             }
@@ -672,7 +718,11 @@ fn spawn_pipeline(
                 continue;
             }
 
-            match encoder.send_frame_buffer(&frame.pixels, frame_ticks as i64) {
+            // `send_frame_buffer` wants bottom-up rows: Media Foundation treats a buffer with
+            // no explicit stride as bottom-up, so top-down rows arrive upside down.
+            flip_vertical(&frame.pixels, width, height, &mut flip_scratch);
+
+            match encoder.send_frame_buffer(&flip_scratch, frame_ticks as i64) {
                 Ok(()) => {
                     shared.encoded.fetch_add(1, Ordering::Relaxed);
                     frame_ticks += ticks_per_frame;
@@ -684,6 +734,20 @@ fn spawn_pipeline(
             }
         }
     })
+}
+
+/// Reverses the rows of a top-down BGRA frame into `out`, in place of a per-row reorder.
+fn flip_vertical(pixels: &[u8], width: u32, height: u32, out: &mut Vec<u8>) {
+    let row_bytes = width as usize * 4;
+    out.resize(pixels.len(), 0);
+    for y in 0..height as usize {
+        let source_y = height as usize - 1 - y;
+        let start = source_y * row_bytes;
+        let end = start + row_bytes;
+        if end <= pixels.len() && y * row_bytes + row_bytes <= out.len() {
+            out[y * row_bytes..y * row_bytes + row_bytes].copy_from_slice(&pixels[start..end]);
+        }
+    }
 }
 
 /// Builds the H.264 + AAC encoder for the given capture size.

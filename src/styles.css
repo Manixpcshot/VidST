@@ -2,20 +2,66 @@
 @tailwind components;
 @tailwind utilities;
 
-:root {
+/* VidST's own theme system. The `data-theme` attribute on <html> swaps every token, so the
+   whole shell re-skins without a class change in any component.
+
+   Values are RGB triplets so Tailwind's `/opacity` modifiers keep working through them. */
+:root,
+[data-theme="aurora"] {
   color-scheme: dark;
-  /* OBS Yami surfaces, shared with the Tailwind palette so plain CSS can use them too. */
-  --obs-window: #1d1f26;
-  --obs-base: #272a33;
-  --obs-surface: #323540;
-  --obs-border: #464b59;
-  --obs-preview: #13141a;
-  --obs-text: #e1e1e1;
-  --obs-dim: #969696;
-  --obs-blue: #476bd7;
-  --obs-green: #37d247;
-  --obs-yellow: #e5af24;
-  --obs-red: #e33b57;
+  --c-window: 9 14 20;
+  --c-base: 15 24 32;
+  --c-surface: 22 34 46;
+  --c-raised: 30 46 60;
+  --c-border: 36 56 74;
+  --c-muted: 76 104 118;
+  --c-preview: 5 8 11;
+  --c-text: 230 242 238;
+  --c-dim: 126 154 148;
+  --obs-blue: 34 211 167; /* emerald accent */
+  --obs-green: 47 230 160;
+  --obs-yellow: 245 193 78;
+  --obs-red: 255 92 122;
+  --obs-glow: 34, 211, 167;
+  --obs-halo: 56, 189, 248;
+}
+
+/* A punchier variant: violet with a fuchsia accent. */
+[data-theme="neon"] {
+  --c-window: 10 6 18;
+  --c-base: 19 12 31;
+  --c-surface: 28 19 48;
+  --c-raised: 44 30 72;
+  --c-border: 51 34 79;
+  --c-muted: 106 88 140;
+  --c-preview: 7 4 13;
+  --c-text: 241 233 255;
+  --c-dim: 154 134 189;
+  --obs-blue: 192 132 252;
+  --obs-green: 74 222 128;
+  --obs-yellow: 251 191 36;
+  --obs-red: 240 67 106;
+  --obs-glow: 192, 132, 252;
+  --obs-halo: 244, 114, 182;
+}
+
+/* Quiet, neutral dark for long sessions. */
+[data-theme="midnight"] {
+  --c-window: 13 17 23;
+  --c-base: 22 27 34;
+  --c-surface: 33 38 45;
+  --c-raised: 48 54 61;
+  --c-border: 48 54 61;
+  --c-muted: 110 118 129;
+  --c-preview: 1 4 9;
+  --c-text: 230 237 243;
+  --c-dim: 139 148 158;
+  --obs-blue: 88 166 255;
+  --obs-green: 63 185 80;
+  --obs-yellow: 210 153 34;
+  --obs-red: 248 81 73;
+  --obs-glow: 88, 166, 255;
+  --obs-halo: 121, 192, 255;
 }
 
 html,
@@ -26,8 +72,8 @@ body,
 
 body {
   margin: 0;
-  background: var(--obs-window);
-  color: var(--obs-text);
+  background: rgb(var(--c-window));
+  color: rgb(var(--c-text));
   font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
   font-size: 13px;
   -webkit-font-smoothing: antialiased;
@@ -38,14 +84,14 @@ body {
 /* Thin scrollbars that fit the dark shell */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #464b59 transparent;
+  scrollbar-color: rgb(var(--c-border)) transparent;
 }
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 *::-webkit-scrollbar-thumb {
-  background: #464b59;
+  background: rgb(var(--c-border));
   border-radius: 999px;
 }
 *::-webkit-scrollbar-track {
@@ -98,7 +144,7 @@ body {
 
 /* The preview canvas: a black stage with the capture centred in it, like OBS's canvas. */
 .canvas-stage {
-  background: var(--obs-preview);
+  background: rgb(var(--c-preview));
 }
 
 /* A subtle grid on the empty canvas, so the stage does not look like a dead rectangle. */
@@ -110,16 +156,158 @@ body {
 
 /* Source selection outline, matching OBS's red selection box around the capture. */
 .canvas-selection {
-  box-shadow: 0 0 0 1px var(--obs-red), 0 0 0 2px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 0 0 1px rgb(var(--obs-red)), 0 0 0 2px rgba(0, 0, 0, 0.55);
 }
 
 /* dB meter bar: green up to -18, yellow to -6, red above. */
 .meter-gradient {
   background: linear-gradient(
     90deg,
-    var(--obs-green) 0%,
-    var(--obs-green) 62%,
-    var(--obs-yellow) 76%,
-    var(--obs-red) 92%
+    rgb(var(--obs-green)) 0%,
+    rgb(var(--obs-green)) 62%,
+    rgb(var(--obs-yellow)) 76%,
+    rgb(var(--obs-red)) 92%
   );
+}
+
+/* ---- motion and glow ------------------------------------------------------------------ */
+
+@keyframes aurora-drift {
+  0%,
+  100% {
+    transform: translate3d(-4%, -2%, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(4%, 3%, 0) scale(1.08);
+  }
+}
+
+@keyframes sheen {
+  from {
+    transform: translateX(-120%);
+  }
+  to {
+    transform: translateX(220%);
+  }
+}
+
+@keyframes ring-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(var(--obs-glow), 0.55);
+  }
+  70% {
+    box-shadow: 0 0 0 8px rgba(var(--obs-glow), 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(var(--obs-glow), 0);
+  }
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes meter-shimmer {
+  from {
+    background-position: 0 0;
+  }
+  to {
+    background-position: 28px 0;
+  }
+}
+
+/* A slow, barely-there aurora behind the whole studio, so the shell is not a flat slab. */
+.app-aurora::before {
+  content: "";
+  position: fixed;
+  inset: -20%;
+  z-index: 0;
+  pointer-events: none;
+  background:
+    radial-gradient(38% 42% at 18% 12%, rgba(var(--obs-glow), 0.16), transparent 70%),
+    radial-gradient(34% 40% at 82% 8%, rgba(var(--obs-halo), 0.12), transparent 72%),
+    radial-gradient(42% 46% at 70% 92%, rgba(var(--obs-glow), 0.1), transparent 74%);
+  filter: blur(28px);
+  animation: aurora-drift 22s ease-in-out infinite;
+}
+
+/* Everything above the aurora. */
+.app-shell {
+  position: relative;
+  z-index: 1;
+}
+
+/* A soft halo on the primary button and the live indicator. */
+.glow-primary {
+  box-shadow:
+    0 0 0 1px rgba(var(--obs-glow), 0.55),
+    0 10px 30px -12px rgba(var(--obs-glow), 0.75);
+}
+
+.glow-ring {
+  animation: ring-pulse 1.9s ease-out infinite;
+}
+
+/* A sweeping highlight across a dock header while recording. */
+.sheen {
+  position: relative;
+  overflow: hidden;
+}
+.sheen::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 20%,
+    rgba(var(--obs-glow), 0.14) 45%,
+    transparent 70%
+  );
+  transform: translateX(-120%);
+  animation: sheen 2.8s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.dock {
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+.dock:hover {
+  border-color: rgb(var(--obs-border) / 0.9);
+  box-shadow: 0 0 0 1px rgba(var(--obs-glow), 0.06) inset;
+}
+
+.enter {
+  animation: rise 0.26s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* The meter gets a faint moving sheen so a loud channel reads as alive. */
+.meter-live {
+  background-image: linear-gradient(
+      90deg,
+      transparent 0%,
+      rgba(255, 255, 255, 0.16) 50%,
+      transparent 100%
+    );
+  background-size: 28px 100%;
+  animation: meter-shimmer 0.9s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .app-aurora::before,
+  .sheen::after,
+  .glow-ring,
+  .meter-live,
+  .enter {
+    animation: none;
+  }
 }

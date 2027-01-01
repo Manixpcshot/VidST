@@ -7,28 +7,27 @@ export default {
         sans: ["Inter", "ui-sans-serif", "system-ui", "Segoe UI", "sans-serif"],
       },
       colors: {
-        // VidST's own accent (record red), used for the primary action and live indicators.
+        // Every token below resolves through a CSS variable, so switching the theme on <html>
+        // re-skins the whole app without a single component knowing about it.
         accent: {
-          DEFAULT: "#e8355f",
-          soft: "#f44870",
-          deep: "#c42249",
+          DEFAULT: "rgb(var(--obs-red) / <alpha-value>)",
+          soft: "rgb(var(--obs-red) / <alpha-value>)",
+          deep: "rgb(var(--obs-red) / <alpha-value>)",
         },
-        // OBS Studio's Yami dark palette (frontend/data/themes/Yami.obt), which the studio
-        // shell is modelled on: window/base/preview surfaces plus the grey ramp.
         obs: {
-          window: "#1d1f26", // --grey7
-          base: "#272a33", // --grey6
-          surface: "#323540", // --grey5
-          raised: "#3c404d", // --grey4
-          border: "#464b59", // --grey3
-          muted: "#5b6273", // --grey1
-          preview: "#13141a", // --grey8
-          text: "#e1e1e1", // --white2
-          dim: "#969696", // --white5
-          blue: "#284cb8", // --blue3
-          green: "#37d247", // --green2
-          yellow: "#e5af24", // --yellow2
-          red: "#e33b57", // --red2
+          window: "rgb(var(--c-window) / <alpha-value>)",
+          base: "rgb(var(--c-base) / <alpha-value>)",
+          surface: "rgb(var(--c-surface) / <alpha-value>)",
+          raised: "rgb(var(--c-raised) / <alpha-value>)",
+          border: "rgb(var(--c-border) / <alpha-value>)",
+          muted: "rgb(var(--c-muted) / <alpha-value>)",
+          preview: "rgb(var(--c-preview) / <alpha-value>)",
+          text: "rgb(var(--c-text) / <alpha-value>)",
+          dim: "rgb(var(--c-dim) / <alpha-value>)",
+          blue: "rgb(var(--obs-blue) / <alpha-value>)",
+          green: "rgb(var(--obs-green) / <alpha-value>)",
+          yellow: "rgb(var(--obs-yellow) / <alpha-value>)",
+          red: "rgb(var(--obs-red) / <alpha-value>)",
         },
       },
       boxShadow: {

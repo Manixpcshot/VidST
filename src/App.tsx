@@ -48,6 +48,14 @@ import type {
 } from "./lib/types";
 import { checkForUpdate, installUpdate, type UpdateStatus } from "./lib/updater";
 
+type ThemeId = "aurora" | "neon" | "midnight";
+
+const THEMES: { id: ThemeId; label: string; hint: string; swatch: string[] }[] = [
+  { id: "aurora", label: "Aurora", hint: "Deep teal with an emerald glow", swatch: ["#0f1820", "#16222e", "#22d3a7", "#ff5c7a"] },
+  { id: "neon", label: "Neon", hint: "Violet with a fuchsia accent", swatch: ["#130c1f", "#1c1330", "#c084fc", "#f0436a"] },
+  { id: "midnight", label: "Midnight", hint: "Quiet neutral dark", swatch: ["#161b22", "#21262d", "#58a6ff", "#f85149"] },
+];
+
 const FPS_CHOICES = [24, 30, 60, 120];
 const QUALITY_CHOICES = [
   { label: "Low", bitrate: 3_000_000 },
@@ -108,6 +116,20 @@ export function App() {
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewEnabled, setPreviewEnabled] = useState(true);
   const [previewPaused, setPreviewPaused] = useState(false);
+  const [theme, setTheme] = useState<ThemeId>(() => {
+    const saved = typeof localStorage !== "undefined" ? localStorage.getItem("vidst-theme") : null;
+    return saved === "neon" || saved === "midnight" || saved === "aurora" ? saved : "aurora";
+  });
+
+  // The theme lives on <html>, so every token in styles.css resolves without a re-render.
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      localStorage.setItem("vidst-theme", theme);
+    } catch {
+      /* private mode */
+    }
+  }, [theme]);
 
   const pollRef = useRef<number | null>(null);
   const meterRef = useRef<number | null>(null);
@@ -169,9 +191,21 @@ export function App() {
 
   useEffect(() => {
     if (!isDesktop) return;
-    let cancelled = false;
 
+    // Meter polling is the one thing here that runs constantly, so it only runs when it can
+    // actually show something: on the studio tab, with at least one channel enabled, and while
+    // recording (so the meters never stand still during a capture).
+    const shouldPoll = tab === "studio" && (settings.systemAudio || settings.microphone);
+    if (!shouldPoll) {
+      if (meterRef.current) window.clearInterval(meterRef.current);
+      meterRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
     const tick = async () => {
+      // Skip the round trip when the window is hidden: nothing is on screen to update.
+      if (document.hidden) return;
       try {
         const next = await api.mixerState();
         if (!cancelled) setChannels(next);
@@ -180,14 +214,14 @@ export function App() {
       }
     };
     tick();
-    meterRef.current = window.setInterval(tick, 66);
+    meterRef.current = window.setInterval(tick, 80);
 
     return () => {
       cancelled = true;
       if (meterRef.current) window.clearInterval(meterRef.current);
       meterRef.current = null;
     };
-  }, []);
+  }, [tab, settings.systemAudio, settings.microphone]);
 
   // ---- preview: a live thumbnail of the capture target ------------------------------
   useEffect(() => {
@@ -449,10 +483,10 @@ export function App() {
       };
 
   return (
-    <div className="flex h-full flex-col bg-obs-window text-obs-text">
+    <div className="app-aurora flex h-full flex-col bg-obs-window text-obs-text">
       <TitleBar info={info} update={update} onOpenUpdater={() => setUpdaterOpen(true)} />
 
-      <div className="flex min-h-0 flex-1">
+      <div className="app-shell flex min-h-0 flex-1">
         <Sidebar tab={tab} setTab={setTab} />
 
         {tab === "studio" ? (
@@ -488,14 +522,18 @@ export function App() {
             onStart={start}
             onStop={stop}
             elapsedMs={stats?.elapsedMs ?? 0}
-            outputDir={outputDir}
             onPickOutputFile={pickOutputFile}
           />
         ) : (
           <main className="min-w-0 flex-1 overflow-y-auto p-4">
             <SettingsTab
               info={info}
+              theme={theme}
+              onTheme={setTheme}
               settings={settings}
+              patch={patch}
+              previewEnabled={previewEnabled}
+              onTogglePreview={() => setPreviewEnabled((v) => !v)}
               outputDir={outputDir}
               onPickOutputDir={pickOutputDir}
               onPickOutputFile={pickOutputFile}
@@ -665,7 +703,6 @@ function Studio(props: {
   onStart: () => void;
   onStop: () => void;
   elapsedMs: number;
-  outputDir: string;
   onPickOutputFile: () => void;
 }) {
   const {
@@ -706,7 +743,7 @@ function Studio(props: {
           captureSize={captureSize}
           targetLabel={targetLabel}
         />
-        <OutputDock settings={settings} patch={patch} outputDir={props.outputDir} />
+
       </div>
 
       {/* ---- centre: the canvas --------------------------------------------------- */}
@@ -873,59 +910,6 @@ function SourceDock({
   );
 }
 
-function OutputDock({
-  settings,
-  patch,
-  outputDir,
-}: {
-  settings: RecordSettings;
-  patch: (next: Partial<RecordSettings>) => void;
-  outputDir: string;
-}) {
-  return (
-    <section className="dock shrink-0">
-      <div className="dock-header">
-        <span>Video</span>
-      </div>
-      <div className="dock-body flex flex-col gap-2">
-        <div className="grid grid-cols-2 gap-1.5">
-          <label className="flex flex-col gap-1">
-            <span className="label">FPS</span>
-            <select
-              className="select"
-              value={settings.fps}
-              onChange={(e) => patch({ fps: Number(e.target.value) })}
-            >
-              {FPS_CHOICES.map((fps) => (
-                <option key={fps} value={fps}>
-                  {fps}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="flex flex-col gap-1">
-            <span className="label">Quality</span>
-            <select
-              className="select"
-              value={settings.videoBitrate}
-              onChange={(e) => patch({ videoBitrate: Number(e.target.value) })}
-            >
-              {QUALITY_CHOICES.map((q) => (
-                <option key={q.bitrate} value={q.bitrate}>
-                  {q.label}
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <p className="truncate text-[11px] text-obs-dim" title={settings.outputPath || outputDir}>
-          {settings.outputPath || outputDir || "Videos/VidST"}
-        </p>
-      </div>
-    </section>
-  );
-}
-
 function PreviewDock({
   frame,
   error,
@@ -957,12 +941,12 @@ function PreviewDock({
 }) {
   return (
     <section className="dock min-h-0 flex-1">
-      <div className="dock-header">
+      <div className={clsx("dock-header", recording && "sheen")}>
         <span>Preview</span>
         <div className="flex items-center gap-1">
           {recording ? (
             <span className="flex items-center gap-1.5 rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-semibold text-accent-soft">
-              <span className="h-1.5 w-1.5 animate-rec-pulse rounded-full bg-accent" />
+              <span className="glow-ring h-1.5 w-1.5 animate-rec-pulse rounded-full bg-accent" />
               REC {formatDuration(elapsedMs)}
             </span>
           ) : null}
@@ -987,12 +971,7 @@ function PreviewDock({
         <div className="canvas-grid pointer-events-none absolute inset-0" />
 
         {enabled && frame ? (
-          <img
-            src={`data:image/jpeg;base64,${frame.data}`}
-            alt="Capture preview"
-            className="canvas-selection relative z-10 max-h-full max-w-full object-contain"
-            draggable={false}
-          />
+          <PreviewCanvas frame={frame} />
         ) : (
           <div className="relative z-10 flex flex-col items-center gap-2 text-center">
             <ImageIcon className="h-8 w-8 text-obs-muted" />
@@ -1040,6 +1019,57 @@ function PreviewDock({
   );
 }
 
+/**
+ * Draws the preview frame without touching React's render path.
+ *
+ * A new frame arrives several times a second. Feeding it through a data URL on an `<img>`
+ * meant building a multi-megabyte string and reconciling the tree on every frame, which is
+ * exactly the stutter it should not cause; painting into a single canvas keeps the DOM still.
+ */
+function PreviewCanvas({ frame }: { frame: PreviewFrame }) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const latest = useRef<PreviewFrame | null>(null);
+  const busy = useRef(false);
+
+  useEffect(() => {
+    latest.current = frame;
+    if (busy.current) return;
+
+    const paint = async () => {
+      busy.current = true;
+      while (latest.current) {
+        const next = latest.current;
+        latest.current = null;
+        const image = new Image();
+        image.src = `data:image/jpeg;base64,${next.data}`;
+        try {
+          await image.decode();
+        } catch {
+          continue;
+        }
+        const canvas = canvasRef.current;
+        if (!canvas) continue;
+        if (canvas.width !== next.width || canvas.height !== next.height) {
+          canvas.width = next.width;
+          canvas.height = next.height;
+        }
+        const ctx = canvas.getContext("2d");
+        if (!ctx) continue;
+        ctx.drawImage(image, 0, 0);
+      }
+      busy.current = false;
+    };
+    paint();
+  }, [frame]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="canvas-selection relative z-10 max-h-full max-w-full object-contain"
+    />
+  );
+}
+
 function ControlBar({
   recording,
   busy,
@@ -1080,13 +1110,13 @@ function ControlBar({
       </div>
 
       {recording ? (
-        <button className="btn btn-primary min-w-[140px]" onClick={onStop} disabled={busy}>
+        <button className="btn btn-primary glow-primary min-w-[140px]" onClick={onStop} disabled={busy}>
           <Square className="h-3.5 w-3.5" />
           {busy ? "Finishing…" : "Stop recording"}
         </button>
       ) : (
         <button
-          className="btn btn-primary min-w-[140px]"
+          className="btn btn-primary glow-primary min-w-[140px]"
           onClick={onStart}
           disabled={!canRecord || busy}
         >
@@ -1233,7 +1263,10 @@ function MixerChannel({
       {/* the meter: a full-width bar under the name, as in OBS's horizontal layout */}
       <div className="relative h-2.5 overflow-hidden rounded-sm bg-obs-window">
         <div
-          className="meter-gradient h-full transition-[width] duration-[66ms] ease-linear"
+          className={clsx(
+            "meter-gradient h-full transition-[width] duration-[66ms] ease-linear",
+            peak > 0.05 && enabled && !muted && "meter-live"
+          )}
           style={{ width: `${peak * 100}%`, opacity: enabled && !muted ? 1 : 0.25 }}
         />
         {hold > 0 ? (
@@ -1333,22 +1366,6 @@ function ControlsDock({
       </div>
       <div className="dock-body flex flex-col gap-2">
         <label className="flex flex-col gap-1">
-          <span className="label">Audio bitrate</span>
-          <select
-            className="select"
-            value={settings.audioBitrate}
-            onChange={(e) => patch({ audioBitrate: Number(e.target.value) })}
-            disabled={!settings.systemAudio && !settings.microphone}
-          >
-            {AUDIO_QUALITY.map((a) => (
-              <option key={a.value} value={a.value}>
-                {a.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="flex flex-col gap-1">
           <span className="label">Output file</span>
           <div className="flex gap-1">
             <input
@@ -1364,13 +1381,13 @@ function ControlsDock({
         </label>
 
         {recording ? (
-          <button className="btn btn-primary w-full" onClick={onStop} disabled={busy}>
+          <button className="btn btn-primary glow-primary w-full" onClick={onStop} disabled={busy}>
             <Square className="h-3.5 w-3.5" />
             {busy ? "Finishing…" : `Stop • ${formatDuration(elapsedMs)}`}
           </button>
         ) : (
           <button
-            className="btn btn-primary w-full"
+            className="btn btn-primary glow-primary w-full"
             onClick={onStart}
             disabled={!canRecord || busy}
           >
@@ -1454,7 +1471,12 @@ function StatusBar({
 
 function SettingsTab({
   info,
+  theme,
+  onTheme,
   settings,
+  patch,
+  previewEnabled,
+  onTogglePreview,
   outputDir,
   onPickOutputDir,
   onPickOutputFile,
@@ -1465,7 +1487,12 @@ function SettingsTab({
   onOpenUpdater,
 }: {
   info: AppInfo | null;
+  theme: ThemeId;
+  onTheme: (theme: ThemeId) => void;
   settings: RecordSettings;
+  patch: (next: Partial<RecordSettings>) => void;
+  previewEnabled: boolean;
+  onTogglePreview: () => void;
   outputDir: string;
   onPickOutputDir: () => void;
   onPickOutputFile: () => void;
@@ -1477,6 +1504,134 @@ function SettingsTab({
 }) {
   return (
     <div className="mx-auto flex max-w-2xl flex-col gap-2">
+      <section className="dock enter">
+        <div className="dock-header">
+          <span>Appearance</span>
+        </div>
+        <div className="dock-body grid grid-cols-3 gap-2">
+          {THEMES.map((t) => (
+            <button
+              key={t.id}
+              onClick={() => onTheme(t.id)}
+              className={clsx(
+                "group flex flex-col gap-2 rounded-md border p-2 text-left transition-all duration-200",
+                theme === t.id
+                  ? "border-obs-blue bg-obs-blue/10 shadow-[0_0_0_1px_rgba(var(--obs-glow),0.35),0_10px_28px_-16px_rgba(var(--obs-glow),0.7)]"
+                  : "border-transparent bg-obs-surface hover:-translate-y-0.5 hover:bg-obs-raised"
+              )}
+            >
+              <span className="flex h-8 overflow-hidden rounded">
+                {t.swatch.map((c) => (
+                  <span key={c} className="flex-1" style={{ background: c }} />
+                ))}
+              </span>
+              <span>
+                <span className="block text-[12px] font-medium text-obs-text">{t.label}</span>
+                <span className="block text-[10px] leading-tight text-obs-dim">{t.hint}</span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </section>
+
+      <section className="dock enter">
+        <div className="dock-header">
+          <span>Video</span>
+        </div>
+        <div className="dock-body flex flex-col gap-2">
+          <div className="grid grid-cols-2 gap-2">
+            <label className="flex flex-col gap-1">
+              <span className="label">Frame rate</span>
+              <select
+                className="select"
+                value={settings.fps}
+                onChange={(e) => patch({ fps: Number(e.target.value) })}
+              >
+                {FPS_CHOICES.map((fps) => (
+                  <option key={fps} value={fps}>
+                    {fps} fps
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1">
+              <span className="label">Quality</span>
+              <select
+                className="select"
+                value={settings.videoBitrate}
+                onChange={(e) => patch({ videoBitrate: Number(e.target.value) })}
+              >
+                {QUALITY_CHOICES.map((q) => (
+                  <option key={q.bitrate} value={q.bitrate}>
+                    {q.label} — {formatBitrate(q.bitrate)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          <label className="flex flex-col gap-1">
+            <span className="label">Audio bitrate</span>
+            <select
+              className="select"
+              value={settings.audioBitrate}
+              onChange={(e) => patch({ audioBitrate: Number(e.target.value) })}
+              disabled={!settings.systemAudio && !settings.microphone}
+            >
+              {AUDIO_QUALITY.map((a) => (
+                <option key={a.value} value={a.value}>
+                  {a.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex cursor-pointer items-center gap-2 text-[12px] text-obs-text">
+            <input
+              type="checkbox"
+              className="h-3.5 w-3.5 accent-obs-blue"
+              checked={settings.cursor}
+              onChange={(e) => patch({ cursor: e.target.checked })}
+            />
+            Show the mouse cursor in the recording
+          </label>
+        </div>
+      </section>
+
+      <section className="dock">
+        <div className="dock-header">
+          <span>Performance</span>
+        </div>
+        <div className="dock-body flex flex-col gap-2">
+          <button
+            onClick={onTogglePreview}
+            className="flex items-center justify-between rounded-md border border-black/30 bg-obs-surface px-2.5 py-2 text-left transition-colors hover:bg-obs-raised"
+          >
+            <span className="flex flex-col">
+              <span className="text-[12px] text-obs-text">Live preview</span>
+              <span className="text-[11px] text-obs-dim">
+                A second capture session at 5 fps. Turn it off if recording feels heavy.
+              </span>
+            </span>
+            <span
+              className={clsx(
+                "relative h-4 w-8 shrink-0 rounded-full transition-colors",
+                previewEnabled ? "bg-obs-blue" : "bg-obs-raised"
+              )}
+            >
+              <span
+                className={clsx(
+                  "absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all",
+                  previewEnabled ? "left-[18px]" : "left-0.5"
+                )}
+              />
+            </span>
+          </button>
+          <p className="text-[11px] text-obs-dim">
+            Frame reading and pixel copies in the capture path are limited to what the encoder
+            actually needs, so a moving screen costs a fraction of what it used to.
+          </p>
+        </div>
+      </section>
+
       <section className="dock">
         <div className="dock-header">
           <span>Output</span>
@@ -1572,7 +1727,7 @@ function SettingsTab({
 
 function ResultPanel({ result, onReveal }: { result: RecordingResult; onReveal: () => void }) {
   return (
-    <section className="animate-slide-in flex shrink-0 items-center gap-3 rounded-md border border-obs-green/30 bg-obs-base px-3 py-2">
+    <section className="enter flex shrink-0 items-center gap-3 rounded-md border border-obs-green/30 bg-obs-base px-3 py-2 shadow-[0_10px_30px_-18px_rgba(var(--obs-glow),0.8)]">
       <div className="flex h-8 w-8 items-center justify-center rounded bg-obs-green/15 text-obs-green">
         <Check className="h-4 w-4" />
       </div>
