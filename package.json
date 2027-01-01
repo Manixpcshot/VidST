@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "type": "module",
-  "description": "VidST — a modern screen recording studio with a WebView UI, inspired by OBS Studio and ShareX.",
+  "description": "VidST - a modern screen recording studio with a WebView UI, inspired by OBS Studio and ShareX.",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -16,6 +16,8 @@
   "dependencies": {
     "@tauri-apps/api": "^2.9.0",
     "@tauri-apps/plugin-dialog": "^2.2.0",
+    "@tauri-apps/plugin-opener": "^2.7.3",
+    "@tauri-apps/plugin-process": "^2.4.0",
     "@tauri-apps/plugin-updater": "^2.9.0",
     "clsx": "^2.1.1",
     "lucide-react": "^0.462.0",

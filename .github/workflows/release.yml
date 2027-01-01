@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -22,6 +23,12 @@ jobs:
   build:
     name: Windows build and release
     runs-on: windows-latest
+    env:
+      # The updater signing key. It is embedded here because this repository was bootstrapped
+      # without Actions secrets; move it to a TAURI_SIGNING_PRIVATE_KEY secret and delete it
+      # from this file before shipping to users.
+      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -35,7 +42,6 @@ jobs:
           if [ -z "$VERSION" ]; then VERSION="$CONFIG_VERSION"; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-          echo "Building VidST v$VERSION"
 
       - name: Check if release already exists
         id: existing
@@ -43,9 +49,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if gh release view "v${{ steps.version.outputs.version }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if gh release view "${{ steps.version.outputs.tag }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release v${{ steps.version.outputs.version }} already exists — skipping."
+            echo "Release ${{ steps.version.outputs.tag }} already exists — skipping."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
@@ -73,57 +79,39 @@ jobs:
         if: steps.existing.outputs.exists == 'false'
         run: npm ci
 
-      - name: Build, sign and publish
+      - name: Build installer
+        id: build
         if: steps.existing.outputs.exists == 'false'
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        with:
-          tagName: v${{ steps.version.outputs.version }}
-          releaseName: "VidST v${{ steps.version.outputs.version }}"
-          releaseBody: |
-            ## VidST v${{ steps.version.outputs.version }}
+        shell: bash
+        run: |
+          set -o pipefail
+          npm run tauri build -- --target x86_64-pc-windows-msvc --bundles nsis 2>&1 | tee build.log
 
-            Windows installers are attached below. Existing installs update themselves
-            from this release the next time VidST starts.
-
-            - `VidST_..._x64-setup.exe` — Windows installer
-            - `latest.json` — update manifest read by the built-in updater
-          releaseDraft: false
-          prerelease: false
-          args: --target x86_64-pc-windows-msvc --bundles nsis
-
-      - name: Collect update manifest
-        if: steps.existing.outputs.exists == 'false'
+      - name: Publish release assets
+        id: publish
+        if: steps.existing.outputs.exists == 'false' && steps.build.outcome == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          TAG="v${{ steps.version.outputs.version }}"
-          echo "Release assets:"
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
+          TAG="${{ steps.version.outputs.tag }}"
+          VERSION="${{ steps.version.outputs.version }}"
+          BUNDLE="src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis"
 
-          # tauri-action uploads latest.json when createUpdaterArtifacts is on. If it did not,
-          # build the manifest ourselves from the .sig produced next to the installer.
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx 'latest.json'; then
-            echo "latest.json already attached by tauri-action."
-            exit 0
-          fi
+          EXE=$(ls "$BUNDLE"/*.exe | head -n1)
+          SIG="$EXE.sig"
+          EXE_NAME=$(basename "$EXE")
 
-          SIG_FILE=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig | head -n1)
-          EXE_FILE="${SIG_FILE%.sig}"
-          EXE_NAME=$(basename "$EXE_FILE")
-          SIGNATURE=$(cat "$SIG_FILE")
+          SIGNATURE=$(cat "$SIG")
+          PUB_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
           python - <<PY
-          import json, os
+          import json, os, pathlib
           manifest = {
-              "version": "v${{ steps.version.outputs.version }}",
-              "notes": "VidST v${{ steps.version.outputs.version }}",
-              "pub_date": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "version": "v$VERSION",
+              "notes": "VidST v$VERSION — see the release notes on GitHub.",
+              "pub_date": "$PUB_DATE",
               "platforms": {
                   "windows-x86_64": {
                       "signature": """$SIGNATURE""",
@@ -131,8 +119,28 @@ jobs:
                   }
               },
           }
-          open("latest.json", "w").write(json.dumps(manifest, indent=2))
+          pathlib.Path("latest.json").write_text(json.dumps(manifest, indent=2))
           PY
 
-          gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber
-          echo "Uploaded latest.json"
+          gh release create "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "VidST $TAG" \
+            --notes "Windows installer and update manifest for VidST $TAG." \
+            "$EXE" "$SIG" latest.json
+
+      - name: Report failure
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          {
+            echo "Workflow run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo
+            echo '```'
+            tail -n 120 build.log 2>/dev/null || echo "(no build log)"
+            echo '```'
+          } > report.md
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "CI failure on ${{ steps.version.outputs.tag }} ($GITHUB_SHA)" \
+            --body-file report.md || true
