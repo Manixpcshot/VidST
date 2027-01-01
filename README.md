@@ -11,7 +11,7 @@ and [ShareX](https://github.com/ShareX/ShareX).
 - **System sound** (WASAPI loopback) and/or **microphone** capture, mixed to one track
 - Choose frame rate (24/30/60/120 fps) and quality (3–25 Mbps)
 - Optional mouse-cursor capture
-- Live recording timer, frame count, output size, dropped frames and audio meter
+- Live recording timer, frame count, output size, dropped frames and per-channel dB meters
 - **Self-updater**: checks GitHub Releases on start-up, downloads the new installer and
   applies it with a single restart
 
@@ -24,6 +24,36 @@ and [ShareX](https://github.com/ShareX/ShareX).
 | `src-tauri/src/audio.rs` | WASAPI capture of the system output and the default microphone, mixed to 48 kHz stereo 16-bit PCM |
 | `src-tauri/src/lib.rs` | Tauri commands, app state and the updater check |
 | `.github/workflows/release.yml` | Builds the Windows NSIS installer and publishes it with the update manifest |
+
+## Studio design (modelled on OBS)
+
+The shell follows the OBS Studio layout: sources down the left, the preview canvas in the
+middle, and the audio mixer plus controls on the right, over a status bar. The palette is
+OBS's own **Yami** dark theme (`frontend/data/themes/Yami.obt` in obs-studio), read straight
+from the OBS sources:
+
+| OBS token | Value | Where VidST uses it |
+| --- | --- | --- |
+| `--grey7` `--bg_window` | `#1d1f26` | window background |
+| `--grey6` `--bg_base` | `#272a33` | docks |
+| `--grey5` | `#323540` | dock headers, mixer cards, inputs |
+| `--grey3` | `#464b59` | borders, scrollbars |
+| `--grey8` `--bg_preview` | `#13141a` | preview canvas |
+| `--red2` | `#e33b57` | selection outline, recording indicator |
+| `--green2` / `--yellow2` | `#37d247` / `#e5af24` | meter bands |
+
+Other OBS conventions carried over:
+
+- The preview is a **live canvas** — a separate low-rate capture session (8 fps, at most
+  960 px wide, JPEG over an event) draws what will be recorded, framed with OBS's red
+  selection box. It has its own capture session, so it never shares a device, an encoder or
+  a thread with the recording.
+- The audio mixer behaves like OBS's: it runs **all the time**, not only while recording, so a
+  fader or a mute can be checked before you press record. Each channel has an on/off switch, a
+  mute button, a fader with a dB readout, a device picker, and a meter with a peak-hold marker
+  and the -18 dB / -6 dB marks OBS draws.
+- Meter ballistics match OBS's defaults: 40 dB/s fall, 1.2 s peak hold, dBFS relative to full
+  scale over a -96..0 dB range.
 
 ## How the recording pipeline works
 
