@@ -320,9 +320,10 @@ async fn stop_recording(
     };
 
     // Flushing the encoder writes the trailing index of the MP4 and can take a moment.
-    let result = blocker(move || recorder.stop()).await?;
-    // Detach the mixer once the encoder is done with the audio.
+    let result = blocker(move || recorder.stop()).await;
+    // Detach the mixer once the encoder is done with the audio, success or not.
     *state.audio_sink.lock() = None;
+    let result = result?;
     let _ = app.emit("record-stopped", &result);
     Ok(result)
 }

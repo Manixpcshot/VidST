@@ -1441,7 +1441,7 @@ function StatusBar({
         ) : null}
         <span className="flex items-center gap-1">
           <Gauge className="h-3 w-3" />
-          CPU ok
+          H.264 · AAC
         </span>
       </span>
     </footer>
