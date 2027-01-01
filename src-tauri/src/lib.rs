@@ -10,6 +10,7 @@
 
 pub mod audio;
 pub mod format;
+pub mod preview;
 pub mod recording;
 
 #[cfg(not(target_os = "windows"))]
@@ -22,15 +23,22 @@ use parking_lot::Mutex;
 use tauri::{Emitter, Manager, State};
 
 use format::{
-    AppInfo, AudioDeviceInfo, MonitorInfo, RecordSettings, RecordStats, RecordingResult,
-    WindowInfo,
+    AppInfo, AudioDeviceInfo, MixerChannel, MixerChannelState, MonitorInfo, RecordSettings,
+    RecordStats, RecordingResult, WindowInfo,
 };
+use audio::{AudioEngine, ChannelSettings, SourceKind};
 use recording::Recorder;
 
 /// Everything the app keeps alive between commands.
 pub struct AppState {
     recorder: Arc<Mutex<Option<Recorder>>>,
     output_dir: Mutex<String>,
+    /// The always-on audio mixer (desktop audio + microphone), like OBS's mixer dock.
+    audio: Arc<AudioEngine>,
+    /// The studio preview session, when one is running.
+    preview: Arc<Mutex<Option<preview::Preview>>>,
+    /// Keeps the mixer connected to the running recording.
+    audio_sink: Mutex<Option<audio::AudioSink>>,
 }
 
 impl Default for AppState {
@@ -38,7 +46,21 @@ impl Default for AppState {
         Self {
             recorder: Arc::new(Mutex::new(None)),
             output_dir: Mutex::new(initial_output_dir()),
+            audio: Arc::new(AudioEngine::start(
+                ChannelSettings::default(),
+                ChannelSettings::default(),
+            )),
+            preview: Arc::new(Mutex::new(None)),
+            audio_sink: Mutex::new(None),
         }
+    }
+}
+
+/// Maps the wire channel name to the mixer channel.
+fn source_of(channel: MixerChannel) -> SourceKind {
+    match channel {
+        MixerChannel::DesktopAudio => SourceKind::Desktop,
+        MixerChannel::Microphone => SourceKind::Microphone,
     }
 }
 
@@ -95,6 +117,106 @@ async fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
     .await
 }
 
+/// Playback endpoints (for the Desktop Audio channel).
+#[tauri::command]
+async fn list_playback_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    blocker(|| Ok(audio::list_output_devices())).await
+}
+
+/// Microphone endpoints.
+#[tauri::command]
+async fn list_microphone_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    blocker(|| Ok(audio::list_input_devices())).await
+}
+
+/// Live state of both mixer channels, polled by the UI for the meters.
+#[tauri::command]
+fn mixer_state(state: State<'_, AppState>) -> Vec<MixerChannelState> {
+    state.audio.channels()
+}
+
+/// Turns a channel on or off (OBS's per-channel on/off switch).
+#[tauri::command]
+fn set_channel_enabled(
+    state: State<'_, AppState>,
+    channel: MixerChannel,
+    enabled: bool,
+) -> Result<(), String> {
+    state.audio.set_enabled(source_of(channel), enabled);
+    Ok(())
+}
+
+/// Sets a channel's fader position. `volume` is linear gain, 0.0 ..= 2.0.
+#[tauri::command]
+fn set_channel_volume(
+    state: State<'_, AppState>,
+    channel: MixerChannel,
+    volume: f32,
+) -> Result<(), String> {
+    state.audio.set_volume(source_of(channel), volume);
+    Ok(())
+}
+
+/// Mutes or unmutes a channel.
+#[tauri::command]
+fn set_channel_muted(
+    state: State<'_, AppState>,
+    channel: MixerChannel,
+    muted: bool,
+) -> Result<(), String> {
+    state.audio.set_muted(source_of(channel), muted);
+    Ok(())
+}
+
+/// Points a channel at a different endpoint; an empty id means the system default.
+#[tauri::command]
+fn set_channel_device(
+    state: State<'_, AppState>,
+    channel: MixerChannel,
+    device_id: String,
+) -> Result<(), String> {
+    state.audio.set_device(source_of(channel), device_id);
+    Ok(())
+}
+
+/// Starts (or restarts) the studio preview for the given capture target.
+#[tauri::command]
+async fn start_preview(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    target: format::CaptureTarget,
+    monitor_index: u32,
+    window_handle: i64,
+    cursor: bool,
+) -> Result<(), String> {
+    let previews = state.preview.clone();
+    blocker(move || {
+        // Drop the previous session first: two capture sessions on one item is wasteful and
+        // the old one would keep emitting frames for the old target.
+        *previews.lock() = None;
+
+        let preview = preview::Preview::start(
+            app,
+            preview::PreviewTarget {
+                target,
+                monitor_index,
+                window_handle,
+                cursor,
+            },
+        )?;
+        *previews.lock() = Some(preview);
+        Ok(())
+    })
+    .await
+}
+
+/// Stops the studio preview.
+#[tauri::command]
+fn stop_preview(state: State<'_, AppState>) -> Result<(), String> {
+    *state.preview.lock() = None;
+    Ok(())
+}
+
 #[tauri::command]
 fn default_output_dir(state: State<'_, AppState>) -> String {
     let dir = state.output_dir.lock().clone();
@@ -135,11 +257,42 @@ async fn start_recording(
             .to_string();
     }
 
+    // Point the live mixer at what the user chose in the UI, so the meters in the studio and
+    // the audio in the file are the same channels.
+    state.audio.update(SourceKind::Desktop, |channel| {
+        channel.enabled = settings.system_audio;
+        channel.device_id = settings.desktop_device_id.clone();
+        channel.volume = settings.desktop_volume.clamp(0.0, 2.0);
+        channel.muted = settings.desktop_muted;
+    });
+    state.audio.update(SourceKind::Microphone, |channel| {
+        channel.enabled = settings.microphone;
+        channel.device_id = settings.microphone_device_id.clone();
+        channel.volume = settings.microphone_volume.clamp(0.0, 2.0);
+        channel.muted = settings.microphone_muted;
+    });
+
+    // Blocks from the mixer reach the encoder through this channel; the guard detaches it.
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(512);
+    let sink = state.audio.attach_sink(tx);
+    let wants_audio = settings.system_audio || settings.microphone;
+
     // Building the encoder and the capture session takes a few hundred milliseconds; keep it
     // off the IPC thread.
-    let recorder = blocker(move || Recorder::start(settings)).await?;
+    let recorder = blocker(move || Recorder::start(settings, if wants_audio { Some(rx) } else { None }))
+        .await;
+    let recorder = match recorder {
+        Ok(recorder) => recorder,
+        Err(e) => {
+            drop(sink);
+            return Err(e);
+        }
+    };
     let stats = recorder.stats();
     *slot.lock() = Some(recorder);
+    // The sink outlives this command; hold it in the state so dropping the recording detaches
+    // it rather than this scope.
+    *state.audio_sink.lock() = Some(sink);
 
     let _ = app.emit("record-started", stats);
     Ok(())
@@ -148,7 +301,12 @@ async fn start_recording(
 /// Polled by the UI while recording to drive the timer, meter and counters.
 #[tauri::command]
 fn recording_stats(state: State<'_, AppState>) -> Option<RecordStats> {
-    state.recorder.lock().as_ref().map(Recorder::stats)
+    let channels = state.audio.channels();
+    state.recorder.lock().as_ref().map(|recorder| {
+        let mut stats = recorder.stats();
+        stats.channels = channels;
+        stats
+    })
 }
 
 #[tauri::command]
@@ -163,6 +321,8 @@ async fn stop_recording(
 
     // Flushing the encoder writes the trailing index of the MP4 and can take a moment.
     let result = blocker(move || recorder.stop()).await?;
+    // Detach the mixer once the encoder is done with the audio.
+    *state.audio_sink.lock() = None;
     let _ = app.emit("record-stopped", &result);
     Ok(result)
 }
@@ -235,6 +395,15 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            list_playback_devices,
+            list_microphone_devices,
+            mixer_state,
+            set_channel_enabled,
+            set_channel_volume,
+            set_channel_muted,
+            set_channel_device,
+            start_preview,
+            stop_preview,
             list_monitors,
             list_windows,
             list_audio_devices,

@@ -4,6 +4,18 @@
 
 :root {
   color-scheme: dark;
+  /* OBS Yami surfaces, shared with the Tailwind palette so plain CSS can use them too. */
+  --obs-window: #1d1f26;
+  --obs-base: #272a33;
+  --obs-surface: #323540;
+  --obs-border: #464b59;
+  --obs-preview: #13141a;
+  --obs-text: #e1e1e1;
+  --obs-dim: #969696;
+  --obs-blue: #476bd7;
+  --obs-green: #37d247;
+  --obs-yellow: #e5af24;
+  --obs-red: #e33b57;
 }
 
 html,
@@ -14,9 +26,10 @@ body,
 
 body {
   margin: 0;
-  background: #07080c;
-  color: #e3e7ef;
+  background: var(--obs-window);
+  color: var(--obs-text);
   font-family: Inter, ui-sans-serif, system-ui, "Segoe UI", sans-serif;
+  font-size: 13px;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
   user-select: none;
@@ -25,14 +38,14 @@ body {
 /* Thin scrollbars that fit the dark shell */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #2b3140 transparent;
+  scrollbar-color: #464b59 transparent;
 }
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 *::-webkit-scrollbar-thumb {
-  background: #2b3140;
+  background: #464b59;
   border-radius: 999px;
 }
 *::-webkit-scrollbar-track {
@@ -41,56 +54,72 @@ body {
 
 @layer components {
   .btn {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg px-3.5 py-2 text-sm font-medium
-      transition-colors duration-150 disabled:opacity-40 disabled:pointer-events-none
-      border border-white/5 bg-ink-700 hover:bg-ink-600 text-ink-100;
+    @apply inline-flex items-center justify-center gap-2 rounded-md px-3 py-1.5 text-[13px]
+      font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-40
+      border border-obs-border/60 bg-obs-surface hover:bg-obs-raised text-obs-text;
   }
   .btn-primary {
-    @apply bg-accent hover:bg-accent-soft text-white border-transparent shadow-glow;
+    @apply border-transparent bg-accent hover:bg-accent-soft text-white;
   }
   .btn-ghost {
-    @apply bg-transparent border-transparent text-ink-300 hover:text-ink-100 hover:bg-ink-700;
+    @apply border-transparent bg-transparent text-obs-dim hover:bg-obs-surface hover:text-obs-text;
   }
   .btn-icon {
-    @apply inline-flex items-center justify-center rounded-lg p-2 text-ink-300 transition-colors
-      hover:bg-ink-700 hover:text-ink-100 border border-transparent;
+    @apply inline-flex h-7 w-7 items-center justify-center rounded-md text-obs-dim
+      transition-colors hover:bg-obs-surface hover:text-obs-text;
   }
-  .card {
-    @apply rounded-xl border border-white/5 bg-ink-850 shadow-panel;
+  /* A dock is the OBS unit of layout: a titled panel that fills its grid cell. */
+  .dock {
+    @apply flex min-h-0 flex-col overflow-hidden rounded-md border border-black/40 bg-obs-base;
+  }
+  .dock-header {
+    @apply flex h-8 shrink-0 items-center justify-between gap-2 border-b border-black/40
+      bg-obs-surface px-2.5 text-[11px] font-semibold uppercase tracking-wider text-obs-dim;
+  }
+  .dock-body {
+    @apply min-h-0 flex-1 overflow-y-auto p-2.5;
   }
   .label {
-    @apply text-[11px] uppercase tracking-wider text-ink-400 font-semibold;
+    @apply text-[11px] font-semibold uppercase tracking-wider text-obs-dim;
   }
   .select {
-    @apply w-full rounded-lg border border-white/5 bg-ink-800 px-3 py-2 text-sm text-ink-100
-      outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/20;
+    @apply w-full rounded-md border border-obs-border/60 bg-obs-window px-2 py-1.5 text-[13px]
+      text-obs-text outline-none focus:border-obs-blue focus:ring-1 focus:ring-obs-blue/40;
   }
   .input {
-    @apply w-full rounded-lg border border-white/5 bg-ink-800 px-3 py-2 text-sm text-ink-100
-      outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/20;
+    @apply w-full rounded-md border border-obs-border/60 bg-obs-window px-2 py-1.5 text-[13px]
+      text-obs-text outline-none focus:border-obs-blue focus:ring-1 focus:ring-obs-blue/40;
   }
   .chip {
-    @apply inline-flex items-center gap-1.5 rounded-md px-2 py-0.5 text-[11px] font-medium
-      border border-white/5 bg-ink-800 text-ink-300;
-  }
-  .kbd {
-    @apply rounded border border-white/10 bg-ink-700 px-1.5 py-0.5 text-[10px] font-mono text-ink-300;
+    @apply inline-flex items-center gap-1.5 rounded px-1.5 py-0.5 text-[11px] font-medium
+      bg-obs-surface text-obs-dim;
   }
 }
 
-/* Preview surface mimics the recorded canvas */
-.preview-surface {
-  background:
-    radial-gradient(120% 120% at 20% 10%, rgba(232, 53, 95, 0.12) 0%, transparent 55%),
-    radial-gradient(120% 120% at 90% 90%, rgba(64, 120, 255, 0.1) 0%, transparent 50%),
-    #0b0d13;
+/* The preview canvas: a black stage with the capture centred in it, like OBS's canvas. */
+.canvas-stage {
+  background: var(--obs-preview);
 }
 
-.checker {
-  background-image: linear-gradient(45deg, #141824 25%, transparent 25%),
-    linear-gradient(-45deg, #141824 25%, transparent 25%),
-    linear-gradient(45deg, transparent 75%, #141824 75%),
-    linear-gradient(-45deg, transparent 75%, #141824 75%);
-  background-size: 16px 16px;
-  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+/* A subtle grid on the empty canvas, so the stage does not look like a dead rectangle. */
+.canvas-grid {
+  background-image: linear-gradient(rgba(255, 255, 255, 0.03) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.03) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* Source selection outline, matching OBS's red selection box around the capture. */
+.canvas-selection {
+  box-shadow: 0 0 0 1px var(--obs-red), 0 0 0 2px rgba(0, 0, 0, 0.55);
+}
+
+/* dB meter bar: green up to -18, yellow to -6, red above. */
+.meter-gradient {
+  background: linear-gradient(
+    90deg,
+    var(--obs-green) 0%,
+    var(--obs-green) 62%,
+    var(--obs-yellow) 76%,
+    var(--obs-red) 92%
+  );
 }

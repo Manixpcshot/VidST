@@ -6,14 +6,25 @@ import {
   ChevronDown,
   Circle,
   Download,
+  Eye,
+  EyeOff,
   FolderOpen,
   Gauge,
+  Headphones,
+  Image as ImageIcon,
+  Maximize2,
   Mic,
+  MicOff,
+  Minimize2,
   Monitor,
+  MoreVertical,
   RefreshCw,
   Settings2,
+  SlidersHorizontal,
+  Speaker,
   Square,
   Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
@@ -21,17 +32,15 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
-import {
-  api,
-  formatBitrate,
-  formatBytes,
-  formatDuration,
-  isDesktop,
-} from "./lib/api";
+import { api, dbToMeter, formatBitrate, formatBytes, formatDb, formatDuration, isDesktop } from "./lib/api";
 import type {
   AppInfo,
+  AudioDeviceInfo,
   CaptureTarget,
+  MixerChannel,
+  MixerChannelState,
   MonitorInfo,
+  PreviewFrame,
   RecordSettings,
   RecordStats,
   RecordingResult,
@@ -62,14 +71,29 @@ const initialSettings: RecordSettings = {
   audioBitrate: 192_000,
   systemAudio: true,
   microphone: false,
+  desktopDeviceId: "",
+  microphoneDeviceId: "",
+  desktopVolume: 1,
+  microphoneVolume: 1,
+  desktopMuted: false,
+  microphoneMuted: false,
   cursor: true,
   outputPath: "",
 };
+
+/** The mixer channels the studio shows, in OBS's order: desktop audio, then microphone. */
+const CHANNELS: { id: MixerChannel; label: string; icon: typeof Speaker }[] = [
+  { id: "desktopaudio", label: "Desktop Audio", icon: Speaker },
+  { id: "microphone", label: "Microphone", icon: Mic },
+];
 
 export function App() {
   const [settings, setSettings] = useState<RecordSettings>(initialSettings);
   const [monitors, setMonitors] = useState<MonitorInfo[]>([]);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const [playbackDevices, setPlaybackDevices] = useState<AudioDeviceInfo[]>([]);
+  const [microphoneDevices, setMicrophoneDevices] = useState<AudioDeviceInfo[]>([]);
+  const [channels, setChannels] = useState<MixerChannelState[]>([]);
   const [info, setInfo] = useState<AppInfo | null>(null);
   const [outputDir, setOutputDir] = useState("");
   const [recording, setRecording] = useState(false);
@@ -79,14 +103,17 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const [update, setUpdate] = useState<UpdateStatus>({ state: "idle" });
   const [updaterOpen, setUpdaterOpen] = useState(false);
-  const [advOpen, setAdvOpen] = useState(false);
-  const [tab, setTab] = useState<"capture" | "settings">("capture");
+  const [tab, setTab] = useState<"studio" | "settings">("studio");
+  const [previewFrame, setPreviewFrame] = useState<PreviewFrame | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewEnabled, setPreviewEnabled] = useState(true);
+  const [previewPaused, setPreviewPaused] = useState(false);
 
   const pollRef = useRef<number | null>(null);
+  const meterRef = useRef<number | null>(null);
 
   const patch = useCallback(
-    (next: Partial<RecordSettings>) =>
-      setSettings((current) => ({ ...current, ...next })),
+    (next: Partial<RecordSettings>) => setSettings((current) => ({ ...current, ...next })),
     []
   );
 
@@ -97,17 +124,21 @@ export function App() {
 
     (async () => {
       try {
-        const [appInfo, monitorList, windowList, dir] = await Promise.all([
+        const [appInfo, monitorList, windowList, dir, playback, mics] = await Promise.all([
           api.appInfo(),
           api.listMonitors(),
           api.listWindows(),
           api.defaultOutputDir(),
+          api.listPlaybackDevices(),
+          api.listMicrophoneDevices(),
         ]);
         if (cancelled) return;
         setInfo(appInfo);
         setMonitors(monitorList);
         setWindows(windowList.filter((w) => !w.isSelf));
         setOutputDir(dir);
+        setPlaybackDevices(playback);
+        setMicrophoneDevices(mics);
         patch({ monitorIndex: monitorList.find((m) => m.isPrimary)?.index ?? 0 });
       } catch (e) {
         setError(String(e));
@@ -125,6 +156,97 @@ export function App() {
       cancelled = true;
     };
   }, [patch]);
+
+  // ---- the mixer runs all the time, exactly like OBS's audio dock -------------------
+  useEffect(() => {
+    if (!isDesktop) return;
+
+    // Tell the mixer which channels the user wants monitored, so the meters are live before
+    // recording starts.
+    api.setChannelEnabled("desktopaudio", settings.systemAudio).catch(() => {});
+    api.setChannelEnabled("microphone", settings.microphone).catch(() => {});
+  }, [settings.systemAudio, settings.microphone]);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    let cancelled = false;
+
+    const tick = async () => {
+      try {
+        const next = await api.mixerState();
+        if (!cancelled) setChannels(next);
+      } catch {
+        /* ignore */
+      }
+    };
+    tick();
+    meterRef.current = window.setInterval(tick, 66);
+
+    return () => {
+      cancelled = true;
+      if (meterRef.current) window.clearInterval(meterRef.current);
+      meterRef.current = null;
+    };
+  }, []);
+
+  // ---- preview: a live thumbnail of the capture target ------------------------------
+  useEffect(() => {
+    if (!isDesktop) return;
+    const unlisten = listen<PreviewFrame>("preview-frame", (event) => {
+      setPreviewFrame(event.payload);
+      setPreviewError(null);
+    });
+    return () => {
+      unlisten.then((off) => off()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    const unlisten = listen<string>("preview-error", (event) => setPreviewError(event.payload));
+    return () => {
+      unlisten.then((off) => off()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop) return;
+    const shouldRun =
+      tab === "studio" && previewEnabled && !previewPaused && (!settings.target || settings.target !== "window" || settings.windowHandle !== 0);
+
+    if (!shouldRun) {
+      api.stopPreview().catch(() => {});
+      return;
+    }
+
+    let cancelled = false;
+    const start = async () => {
+      try {
+        await api.startPreview(
+          settings.target,
+          settings.monitorIndex,
+          settings.windowHandle,
+          settings.cursor
+        );
+        if (!cancelled) setPreviewError(null);
+      } catch (e) {
+        if (!cancelled) setPreviewError(String(e));
+      }
+    };
+    start();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [tab, previewEnabled, previewPaused, settings.target, settings.monitorIndex, settings.windowHandle, settings.cursor]);
+
+  // Stop the preview when the window goes away.
+  useEffect(() => {
+    if (!isDesktop) return;
+    return () => {
+      api.stopPreview().catch(() => {});
+    };
+  }, []);
 
   // ---- stats polling ----------------------------------------------------------------
   useEffect(() => {
@@ -259,74 +381,121 @@ export function App() {
     }
   }, [update]);
 
+  // ---- mixer helpers ----------------------------------------------------------------
+  const channelFor = useCallback(
+    (id: MixerChannel) => channels.find((c) => c.channel === id) ?? null,
+    [channels]
+  );
+
+  const setMixerChannel = useCallback(
+    (id: MixerChannel, enabled: boolean) => {
+      if (id === "desktopaudio") patch({ systemAudio: enabled });
+      else patch({ microphone: enabled });
+      api.setChannelEnabled(id, enabled).catch((e) => setError(String(e)));
+    },
+    [patch]
+  );
+
+  const setMixerVolume = useCallback(
+    (id: MixerChannel, volume: number) => {
+      if (id === "desktopaudio") patch({ desktopVolume: volume });
+      else patch({ microphoneVolume: volume });
+      api.setChannelVolume(id, volume).catch((e) => setError(String(e)));
+    },
+    [patch]
+  );
+
+  const setMixerMute = useCallback(
+    (id: MixerChannel, muted: boolean) => {
+      if (id === "desktopaudio") patch({ desktopMuted: muted });
+      else patch({ microphoneMuted: muted });
+      api.setChannelMuted(id, muted).catch((e) => setError(String(e)));
+    },
+    [patch]
+  );
+
+  const setMixerDevice = useCallback(
+    (id: MixerChannel, deviceId: string) => {
+      if (id === "desktopaudio") patch({ desktopDeviceId: deviceId });
+      else patch({ microphoneDeviceId: deviceId });
+      api.setChannelDevice(id, deviceId).catch((e) => setError(String(e)));
+    },
+    [patch]
+  );
+
   const targetLabel = useMemo(() => {
     if (settings.target === "screen") return "Entire screen";
     if (settings.target === "monitor") {
       const monitor = monitors.find((m) => m.index === settings.monitorIndex);
-      return monitor ? monitor.name : "Display";
+      return monitor ? `${monitor.name} — ${monitor.width}×${monitor.height}` : "Display";
     }
     const window = windows.find((w) => w.handle === settings.windowHandle);
     return window?.title ?? "Window";
   }, [settings, monitors, windows]);
 
   const canRecord =
-    isDesktop &&
-    !busy &&
-    (settings.target !== "window" || settings.windowHandle !== 0);
+    isDesktop && !busy && (settings.target !== "window" || settings.windowHandle !== 0);
+
+  const activeMonitor = monitors.find((m) => m.index === settings.monitorIndex);
+  const captureSize = stats
+    ? { width: stats.videoWidth, height: stats.videoHeight }
+    : {
+        width: settings.target === "window"
+          ? windows.find((w) => w.handle === settings.windowHandle)?.width ?? 0
+          : activeMonitor?.width ?? 0,
+        height: settings.target === "window"
+          ? windows.find((w) => w.handle === settings.windowHandle)?.height ?? 0
+          : activeMonitor?.height ?? 0,
+      };
 
   return (
-    <div className="flex h-full flex-col bg-ink-950 text-ink-100">
-      <TitleBar
-        info={info}
-        update={update}
-        onOpenUpdater={() => setUpdaterOpen(true)}
-      />
+    <div className="flex h-full flex-col bg-obs-window text-obs-text">
+      <TitleBar info={info} update={update} onOpenUpdater={() => setUpdaterOpen(true)} />
 
       <div className="flex min-h-0 flex-1">
         <Sidebar tab={tab} setTab={setTab} />
 
-        <main className="flex min-w-0 flex-1 flex-col gap-4 overflow-y-auto p-6">
-          {tab === "capture" ? (
-            <>
-              <PreviewPanel
-                recording={recording}
-                stats={stats}
-                settings={settings}
-                monitors={monitors}
-                targetLabel={targetLabel}
-              />
-
-              <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1.15fr_1fr]">
-                <SourcePanel
-                  settings={settings}
-                  monitors={monitors}
-                  windows={windows}
-                  patch={patch}
-                  onRefresh={refreshLists}
-                />
-                <AudioPanel settings={settings} patch={patch} />
-              </div>
-
-              {advOpen ? (
-                <AdvancedPanel
-                  settings={settings}
-                  patch={patch}
-                  outputDir={outputDir}
-                  onPickFile={pickOutputFile}
-                />
-              ) : null}
-
-              {error ? <ErrorBanner message={error} /> : null}
-
-              {result ? (
-                <ResultPanel result={result} onReveal={() => revealItemInDir(result.path)} />
-              ) : null}
-            </>
-          ) : (
+        {tab === "studio" ? (
+          <Studio
+            settings={settings}
+            patch={patch}
+            monitors={monitors}
+            windows={windows}
+            playbackDevices={playbackDevices}
+            microphoneDevices={microphoneDevices}
+            channels={channels}
+            channelFor={channelFor}
+            onChannelEnabled={setMixerChannel}
+            onChannelVolume={setMixerVolume}
+            onChannelMute={setMixerMute}
+            onChannelDevice={setMixerDevice}
+            onRefresh={refreshLists}
+            previewFrame={previewFrame}
+            previewError={previewError}
+            previewEnabled={previewEnabled}
+            previewPaused={previewPaused}
+            onTogglePreview={() => setPreviewEnabled((v) => !v)}
+            onTogglePause={() => setPreviewPaused((v) => !v)}
+            recording={recording}
+            stats={stats}
+            targetLabel={targetLabel}
+            captureSize={captureSize}
+            error={error}
+            result={result}
+            onRevealResult={() => result && revealItemInDir(result.path)}
+            busy={busy}
+            canRecord={canRecord}
+            onStart={start}
+            onStop={stop}
+            elapsedMs={stats?.elapsedMs ?? 0}
+            outputDir={outputDir}
+            onPickOutputFile={pickOutputFile}
+          />
+        ) : (
+          <main className="min-w-0 flex-1 overflow-y-auto p-4">
             <SettingsTab
               info={info}
               settings={settings}
-              patch={patch}
               outputDir={outputDir}
               onPickOutputDir={pickOutputDir}
               onPickOutputFile={pickOutputFile}
@@ -336,19 +505,18 @@ export function App() {
               onInstall={beginInstall}
               onOpenUpdater={() => setUpdaterOpen(true)}
             />
-          )}
-        </main>
+          </main>
+        )}
       </div>
 
-      <BottomBar
+      <StatusBar
         recording={recording}
-        busy={busy}
-        canRecord={canRecord}
         elapsedMs={stats?.elapsedMs ?? 0}
-        onStart={start}
-        onStop={stop}
-        onToggleAdvanced={() => setAdvOpen((v) => !v)}
-        advancedOpen={advOpen}
+        frames={stats?.frames ?? 0}
+        dropped={stats?.droppedFrames ?? 0}
+        outputBytes={stats?.outputBytes ?? 0}
+        captureSize={captureSize}
+        fps={settings.fps}
         targetLabel={targetLabel}
       />
 
@@ -365,6 +533,8 @@ export function App() {
 }
 
 // ---------------------------------------------------------------------------------------
+// Shell
+// ---------------------------------------------------------------------------------------
 
 function TitleBar({
   info,
@@ -378,18 +548,14 @@ function TitleBar({
   return (
     <header
       data-tauri-drag-region
-      className="flex h-11 shrink-0 items-center justify-between border-b border-white/5 bg-ink-900 px-3"
+      className="flex h-9 shrink-0 items-center justify-between border-b border-black/50 bg-obs-base px-2"
     >
       <div className="flex items-center gap-2" data-tauri-drag-region>
-        <div className="flex h-6 w-6 items-center justify-center rounded-md bg-accent/15 ring-1 ring-accent/40">
-          <Circle className="h-3 w-3 fill-accent text-accent" />
+        <div className="flex h-5 w-5 items-center justify-center rounded bg-accent/20 ring-1 ring-accent/50">
+          <Circle className="h-2.5 w-2.5 fill-accent text-accent" />
         </div>
-        <span className="text-sm font-semibold tracking-tight">VidST</span>
-        {info ? (
-          <span className="chip">v{info.version}</span>
-        ) : (
-          <span className="chip">web preview</span>
-        )}
+        <span className="text-[13px] font-semibold tracking-tight">VidST Studio</span>
+        {info ? <span className="chip">v{info.version}</span> : <span className="chip">web preview</span>}
       </div>
 
       <div className="flex items-center gap-1">
@@ -400,7 +566,7 @@ function TitleBar({
         >
           <Download className="h-4 w-4" />
           {update.state === "available" ? (
-            <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-accent" />
+            <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-accent" />
           ) : null}
         </button>
         <WindowButtons />
@@ -435,27 +601,27 @@ function Sidebar({
   tab,
   setTab,
 }: {
-  tab: "capture" | "settings";
-  setTab: (tab: "capture" | "settings") => void;
+  tab: "studio" | "settings";
+  setTab: (tab: "studio" | "settings") => void;
 }) {
   const items = [
-    { id: "capture" as const, label: "Record", icon: Circle },
+    { id: "studio" as const, label: "Studio", icon: SlidersHorizontal },
     { id: "settings" as const, label: "Settings", icon: Settings2 },
   ];
   return (
-    <nav className="flex w-16 shrink-0 flex-col items-center gap-1 border-r border-white/5 bg-ink-900 py-3">
+    <nav className="flex w-14 shrink-0 flex-col items-center gap-1 border-r border-black/50 bg-obs-base py-2">
       {items.map(({ id, label, icon: Icon }) => (
         <button
           key={id}
           onClick={() => setTab(id)}
           className={clsx(
-            "flex w-14 flex-col items-center gap-1 rounded-lg py-2 text-[10px] font-medium transition-colors",
+            "flex w-12 flex-col items-center gap-0.5 rounded-md py-1.5 text-[10px] font-medium transition-colors",
             tab === id
-              ? "bg-ink-700 text-ink-100"
-              : "text-ink-400 hover:bg-ink-800 hover:text-ink-200"
+              ? "bg-obs-surface text-obs-text"
+              : "text-obs-dim hover:bg-obs-surface/60 hover:text-obs-text"
           )}
         >
-          <Icon className={clsx("h-4 w-4", id === "capture" && "text-accent")} />
+          <Icon className={clsx("h-4 w-4", tab === id && "text-obs-blue")} />
           {label}
         </button>
       ))}
@@ -463,88 +629,154 @@ function Sidebar({
   );
 }
 
-function PreviewPanel({
-  recording,
-  stats,
-  settings,
-  monitors,
-  targetLabel,
-}: {
-  recording: boolean;
-  stats: RecordStats | null;
+// ---------------------------------------------------------------------------------------
+// Studio: preview in the middle, sources on the left, mixer and controls on the right
+// ---------------------------------------------------------------------------------------
+
+function Studio(props: {
   settings: RecordSettings;
-  monitors: MonitorInfo[];
-  targetLabel: string;
-}) {
-  const monitor = monitors.find((m) => m.index === settings.monitorIndex);
-  const width = stats?.videoWidth || monitor?.width || 1920;
-  const height = stats?.videoHeight || monitor?.height || 1080;
-  const peak = stats?.audioPeak ?? 0;
-
-  return (
-    <section className="card overflow-hidden">
-      <div className="preview-surface relative flex aspect-video max-h-[340px] w-full items-center justify-center">
-        <div className="checker absolute inset-0 opacity-40" />
-        <div className="relative z-10 flex flex-col items-center gap-2 text-center">
-          <div className="text-2xl font-semibold tracking-tight">{targetLabel}</div>
-          <div className="text-sm text-ink-400">
-            {width} × {height} · {settings.fps} fps · {formatBitrate(settings.videoBitrate)}
-          </div>
-          {recording ? (
-            <div className="mt-2 inline-flex items-center gap-2 rounded-full bg-black/50 px-3 py-1">
-              <span className="h-2.5 w-2.5 animate-rec-pulse rounded-full bg-accent" />
-              <span className="font-mono text-lg tabular-nums">
-                {stats ? formatDuration(stats.elapsedMs) : "0:00"}
-              </span>
-              {!stats ? <span className="text-xs text-ink-400">starting…</span> : null}
-            </div>
-          ) : (
-            <span className="chip mt-2">Ready to record</span>
-          )}
-        </div>
-
-        {recording ? (
-          <div className="absolute bottom-3 left-3 right-3 z-10 flex items-center gap-4 rounded-lg bg-black/55 px-3 py-2 text-xs text-ink-200 backdrop-blur">
-            <Stat label="Frames" value={String(stats?.frames ?? 0)} />
-            <Stat label="Size" value={formatBytes(stats?.outputBytes ?? 0)} />
-            <Stat label="Dropped" value={String(stats?.droppedFrames ?? 0)} />
-            <div className="ml-auto flex items-center gap-2">
-              <Volume2 className="h-3.5 w-3.5 text-ink-400" />
-              <div className="h-1.5 w-24 overflow-hidden rounded-full bg-ink-700">
-                <div
-                  className="h-full rounded-full bg-accent transition-[width] duration-100"
-                  style={{ width: `${Math.min(100, peak * 100)}%` }}
-                />
-              </div>
-            </div>
-          </div>
-        ) : null}
-      </div>
-    </section>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="flex flex-col">
-      <span className="text-[10px] uppercase tracking-wider text-ink-400">{label}</span>
-      <span className="font-mono tabular-nums text-ink-100">{value}</span>
-    </div>
-  );
-}
-
-function SourcePanel({
-  settings,
-  monitors,
-  windows,
-  patch,
-  onRefresh,
-}: {
-  settings: RecordSettings;
+  patch: (next: Partial<RecordSettings>) => void;
   monitors: MonitorInfo[];
   windows: WindowInfo[];
-  patch: (next: Partial<RecordSettings>) => void;
+  playbackDevices: AudioDeviceInfo[];
+  microphoneDevices: AudioDeviceInfo[];
+  channels: MixerChannelState[];
+  channelFor: (id: MixerChannel) => MixerChannelState | null;
+  onChannelEnabled: (id: MixerChannel, enabled: boolean) => void;
+  onChannelVolume: (id: MixerChannel, volume: number) => void;
+  onChannelMute: (id: MixerChannel, muted: boolean) => void;
+  onChannelDevice: (id: MixerChannel, deviceId: string) => void;
   onRefresh: () => void;
+  previewFrame: PreviewFrame | null;
+  previewError: string | null;
+  previewEnabled: boolean;
+  previewPaused: boolean;
+  onTogglePreview: () => void;
+  onTogglePause: () => void;
+  recording: boolean;
+  stats: RecordStats | null;
+  targetLabel: string;
+  captureSize: { width: number; height: number };
+  error: string | null;
+  result: RecordingResult | null;
+  onRevealResult: () => void;
+  busy: boolean;
+  canRecord: boolean;
+  onStart: () => void;
+  onStop: () => void;
+  elapsedMs: number;
+  outputDir: string;
+  onPickOutputFile: () => void;
+}) {
+  const {
+    settings,
+    patch,
+    monitors,
+    windows,
+    previewFrame,
+    previewError,
+    previewEnabled,
+    previewPaused,
+    onTogglePreview,
+    onTogglePause,
+    recording,
+    stats,
+    targetLabel,
+    captureSize,
+    error,
+    result,
+    onRevealResult,
+    busy,
+    canRecord,
+    onStart,
+    onStop,
+    elapsedMs,
+  } = props;
+
+  return (
+    <main className="grid min-h-0 flex-1 grid-cols-[240px_minmax(0,1fr)_300px] grid-rows-[minmax(0,1fr)] gap-1.5 p-1.5">
+      {/* ---- left: sources -------------------------------------------------------- */}
+      <div className="flex min-h-0 flex-col gap-1.5">
+        <SourceDock
+          settings={settings}
+          patch={patch}
+          monitors={monitors}
+          windows={windows}
+          onRefresh={props.onRefresh}
+          captureSize={captureSize}
+          targetLabel={targetLabel}
+        />
+        <OutputDock settings={settings} patch={patch} outputDir={props.outputDir} />
+      </div>
+
+      {/* ---- centre: the canvas --------------------------------------------------- */}
+      <div className="flex min-h-0 min-w-0 flex-col gap-1.5">
+        <PreviewDock
+          frame={previewFrame}
+          error={previewError}
+          enabled={previewEnabled}
+          paused={previewPaused}
+          onTogglePreview={onTogglePreview}
+          onTogglePause={onTogglePause}
+          recording={recording}
+          targetLabel={targetLabel}
+          captureSize={captureSize}
+          fps={settings.fps}
+          bitrate={settings.videoBitrate}
+          elapsedMs={elapsedMs}
+          stats={stats}
+        />
+
+        {error ? <ErrorBanner message={error} /> : null}
+        {result ? <ResultPanel result={result} onReveal={onRevealResult} /> : null}
+
+        <ControlBar
+          recording={recording}
+          busy={busy}
+          canRecord={canRecord}
+          elapsedMs={elapsedMs}
+          onStart={onStart}
+          onStop={onStop}
+          targetLabel={targetLabel}
+          stats={stats}
+        />
+      </div>
+
+      {/* ---- right: mixer --------------------------------------------------------- */}
+      <div className="flex min-h-0 flex-col gap-1.5">
+        <MixerDock {...props} />
+        <ControlsDock
+          settings={settings}
+          patch={patch}
+          recording={recording}
+          busy={busy}
+          canRecord={canRecord}
+          onStart={onStart}
+          onStop={onStop}
+          elapsedMs={elapsedMs}
+          onPickOutputFile={props.onPickOutputFile}
+        />
+      </div>
+    </main>
+  );
+}
+
+function SourceDock({
+  settings,
+  patch,
+  monitors,
+  windows,
+  onRefresh,
+  captureSize,
+  targetLabel,
+}: {
+  settings: RecordSettings;
+  patch: (next: Partial<RecordSettings>) => void;
+  monitors: MonitorInfo[];
+  windows: WindowInfo[];
+  onRefresh: () => void;
+  captureSize: { width: number; height: number };
+  targetLabel: string;
 }) {
   const targets: { id: CaptureTarget; label: string; icon: typeof Monitor }[] = [
     { id: "screen", label: "Screen", icon: Monitor },
@@ -553,200 +785,676 @@ function SourcePanel({
   ];
 
   return (
-    <section className="card flex flex-col gap-4 p-4">
-      <div className="flex items-center justify-between">
-        <h2 className="text-sm font-semibold">Capture source</h2>
-        <button className="btn-icon" onClick={onRefresh} title="Refresh sources">
-          <RefreshCw className="h-3.5 w-3.5" />
+    <section className="dock min-h-0 flex-1">
+      <div className="dock-header">
+        <span>Sources</span>
+        <button className="btn-icon h-6 w-6" onClick={onRefresh} title="Refresh sources">
+          <RefreshCw className="h-3 w-3" />
         </button>
       </div>
-
-      <div className="grid grid-cols-3 gap-2">
-        {targets.map(({ id, label, icon: Icon }) => (
-          <button
-            key={id}
-            onClick={() => patch({ target: id })}
-            className={clsx(
-              "flex flex-col items-center gap-1.5 rounded-lg border px-2 py-3 text-xs font-medium transition-colors",
-              settings.target === id
-                ? "border-accent/60 bg-accent/10 text-ink-100"
-                : "border-white/5 bg-ink-800 text-ink-300 hover:bg-ink-700"
-            )}
-          >
-            <Icon className="h-4 w-4" />
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {settings.target === "monitor" ? (
-        <label className="flex flex-col gap-1.5">
-          <span className="label">Display</span>
-          <select
-            className="select"
-            value={settings.monitorIndex}
-            onChange={(e) => patch({ monitorIndex: Number(e.target.value) })}
-          >
-            {monitors.map((m) => (
-              <option key={m.index} value={m.index}>
-                {m.name} — {m.width}×{m.height}
-                {m.refreshRate ? ` @ ${m.refreshRate}Hz` : ""}
-                {m.isPrimary ? " (primary)" : ""}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
-
-      {settings.target === "window" ? (
-        <label className="flex flex-col gap-1.5">
-          <span className="label">Window</span>
-          <select
-            className="select"
-            value={settings.windowHandle}
-            onChange={(e) => patch({ windowHandle: Number(e.target.value) })}
-          >
-            <option value={0}>Choose a window…</option>
-            {windows.map((w) => (
-              <option key={w.handle} value={w.handle}>
-                {w.title} — {w.processName}
-              </option>
-            ))}
-          </select>
-        </label>
-      ) : null}
-
-      <div className="grid grid-cols-2 gap-3">
-        <label className="flex flex-col gap-1.5">
-          <span className="label">Frame rate</span>
-          <select
-            className="select"
-            value={settings.fps}
-            onChange={(e) => patch({ fps: Number(e.target.value) })}
-          >
-            {FPS_CHOICES.map((fps) => (
-              <option key={fps} value={fps}>
-                {fps} fps
-              </option>
-            ))}
-          </select>
-        </label>
-
-        <label className="flex flex-col gap-1.5">
-          <span className="label">Quality</span>
-          <select
-            className="select"
-            value={settings.videoBitrate}
-            onChange={(e) => patch({ videoBitrate: Number(e.target.value) })}
-          >
-            {QUALITY_CHOICES.map((q) => (
-              <option key={q.bitrate} value={q.bitrate}>
-                {q.label} — {formatBitrate(q.bitrate)}
-              </option>
-            ))}
-          </select>
-        </label>
-      </div>
-
-      <Toggle
-        checked={settings.cursor}
-        onChange={(cursor) => patch({ cursor })}
-        label="Show mouse cursor"
-      />
-    </section>
-  );
-}
-
-function AudioPanel({
-  settings,
-  patch,
-}: {
-  settings: RecordSettings;
-  patch: (next: Partial<RecordSettings>) => void;
-}) {
-  return (
-    <section className="card flex flex-col gap-4 p-4">
-      <div className="flex items-center gap-2">
-        <Gauge className="h-4 w-4 text-accent" />
-        <h2 className="text-sm font-semibold">Audio</h2>
-      </div>
-
-      <Toggle
-        checked={settings.systemAudio}
-        onChange={(systemAudio) => patch({ systemAudio })}
-        label="System sound"
-        hint="What your speakers are playing"
-        icon={<Volume2 className="h-3.5 w-3.5" />}
-      />
-      <Toggle
-        checked={settings.microphone}
-        onChange={(microphone) => patch({ microphone })}
-        label="Microphone"
-        hint="Default recording device"
-        icon={<Mic className="h-3.5 w-3.5" />}
-      />
-
-      <label className="flex flex-col gap-1.5">
-        <span className="label">Audio bitrate</span>
-        <select
-          className="select"
-          value={settings.audioBitrate}
-          onChange={(e) => patch({ audioBitrate: Number(e.target.value) })}
-          disabled={!settings.systemAudio && !settings.microphone}
-        >
-          {AUDIO_QUALITY.map((a) => (
-            <option key={a.value} value={a.value}>
-              {a.label}
-            </option>
+      <div className="dock-body flex flex-col gap-2">
+        <div className="grid grid-cols-3 gap-1">
+          {targets.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => patch({ target: id })}
+              className={clsx(
+                "flex flex-col items-center gap-1 rounded-md border px-1 py-2 text-[10px] font-medium transition-colors",
+                settings.target === id
+                  ? "border-obs-blue bg-obs-blue/20 text-obs-text"
+                  : "border-transparent bg-obs-surface text-obs-dim hover:bg-obs-raised hover:text-obs-text"
+              )}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              {label}
+            </button>
           ))}
-        </select>
-      </label>
+        </div>
 
-      <p className="text-xs leading-relaxed text-ink-400">
-        Sound is captured with WASAPI and encoded to AAC, then muxed into the MP4 next to the
-        H.264 video.
-      </p>
+        {settings.target === "monitor" ? (
+          <label className="flex flex-col gap-1">
+            <span className="label">Display</span>
+            <select
+              className="select"
+              value={settings.monitorIndex}
+              onChange={(e) => patch({ monitorIndex: Number(e.target.value) })}
+            >
+              {monitors.map((m) => (
+                <option key={m.index} value={m.index}>
+                  {m.name} — {m.width}×{m.height}
+                  {m.isPrimary ? " (primary)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+
+        {settings.target === "window" ? (
+          <label className="flex flex-col gap-1">
+            <span className="label">Window</span>
+            <select
+              className="select"
+              value={settings.windowHandle}
+              onChange={(e) => patch({ windowHandle: Number(e.target.value) })}
+            >
+              <option value={0}>Choose a window…</option>
+              {windows.map((w) => (
+                <option key={w.handle} value={w.handle}>
+                  {w.title} — {w.processName}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+
+        {/* The source list, as OBS shows it: one row for the capture, with what it is. */}
+        <div className="mt-1 flex flex-col gap-1">
+          <span className="label">Capture</span>
+          <div className="flex items-center gap-2 rounded-md border border-transparent bg-obs-surface px-2 py-1.5">
+            <Eye className="h-3.5 w-3.5 shrink-0 text-obs-dim" />
+            <span className="min-w-0 flex-1 truncate text-[12px]">{targetLabel}</span>
+            <span className="shrink-0 font-mono text-[10px] text-obs-dim">
+              {captureSize.width}×{captureSize.height}
+            </span>
+          </div>
+        </div>
+
+        <label className="mt-auto flex cursor-pointer items-center gap-2 rounded-md bg-obs-surface px-2 py-1.5 text-[12px]">
+          <input
+            type="checkbox"
+            className="h-3.5 w-3.5 accent-obs-blue"
+            checked={settings.cursor}
+            onChange={(e) => patch({ cursor: e.target.checked })}
+          />
+          Show mouse cursor
+        </label>
+      </div>
     </section>
   );
 }
 
-function AdvancedPanel({
+function OutputDock({
   settings,
   patch,
   outputDir,
-  onPickFile,
 }: {
   settings: RecordSettings;
   patch: (next: Partial<RecordSettings>) => void;
   outputDir: string;
-  onPickFile: () => void;
 }) {
   return (
-    <section className="card animate-slide-in flex flex-col gap-3 p-4">
-      <h2 className="text-sm font-semibold">Output</h2>
-      <div className="flex items-center gap-2">
-        <input
-          className="input flex-1"
-          value={settings.outputPath}
-          placeholder={`${outputDir || "Videos/VidST"}/VidST-<timestamp>.mp4`}
-          onChange={(e) => patch({ outputPath: e.target.value })}
-        />
-        <button className="btn" onClick={onPickFile}>
-          <FolderOpen className="h-4 w-4" />
-          Choose…
-        </button>
+    <section className="dock shrink-0">
+      <div className="dock-header">
+        <span>Video</span>
       </div>
-      <p className="text-xs text-ink-400">
-        Leave the field empty to save with an automatic timestamp inside the output folder.
-      </p>
+      <div className="dock-body flex flex-col gap-2">
+        <div className="grid grid-cols-2 gap-1.5">
+          <label className="flex flex-col gap-1">
+            <span className="label">FPS</span>
+            <select
+              className="select"
+              value={settings.fps}
+              onChange={(e) => patch({ fps: Number(e.target.value) })}
+            >
+              {FPS_CHOICES.map((fps) => (
+                <option key={fps} value={fps}>
+                  {fps}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="flex flex-col gap-1">
+            <span className="label">Quality</span>
+            <select
+              className="select"
+              value={settings.videoBitrate}
+              onChange={(e) => patch({ videoBitrate: Number(e.target.value) })}
+            >
+              {QUALITY_CHOICES.map((q) => (
+                <option key={q.bitrate} value={q.bitrate}>
+                  {q.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        <p className="truncate text-[11px] text-obs-dim" title={settings.outputPath || outputDir}>
+          {settings.outputPath || outputDir || "Videos/VidST"}
+        </p>
+      </div>
     </section>
   );
 }
 
+function PreviewDock({
+  frame,
+  error,
+  enabled,
+  paused,
+  onTogglePreview,
+  onTogglePause,
+  recording,
+  targetLabel,
+  captureSize,
+  fps,
+  bitrate,
+  elapsedMs,
+  stats,
+}: {
+  frame: PreviewFrame | null;
+  error: string | null;
+  enabled: boolean;
+  paused: boolean;
+  onTogglePreview: () => void;
+  onTogglePause: () => void;
+  recording: boolean;
+  targetLabel: string;
+  captureSize: { width: number; height: number };
+  fps: number;
+  bitrate: number;
+  elapsedMs: number;
+  stats: RecordStats | null;
+}) {
+  return (
+    <section className="dock min-h-0 flex-1">
+      <div className="dock-header">
+        <span>Preview</span>
+        <div className="flex items-center gap-1">
+          {recording ? (
+            <span className="flex items-center gap-1.5 rounded bg-accent/20 px-1.5 py-0.5 text-[10px] font-semibold text-accent-soft">
+              <span className="h-1.5 w-1.5 animate-rec-pulse rounded-full bg-accent" />
+              REC {formatDuration(elapsedMs)}
+            </span>
+          ) : null}
+          <button
+            className="btn-icon h-6 w-6"
+            onClick={onTogglePause}
+            title={paused ? "Resume preview" : "Pause preview"}
+          >
+            {paused ? <Maximize2 className="h-3 w-3" /> : <Minimize2 className="h-3 w-3" />}
+          </button>
+          <button
+            className={clsx("btn-icon h-6 w-6", !enabled && "text-obs-dim")}
+            onClick={onTogglePreview}
+            title={enabled ? "Hide preview" : "Show preview"}
+          >
+            {enabled ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+          </button>
+        </div>
+      </div>
+
+      <div className="canvas-stage relative flex min-h-0 flex-1 items-center justify-center overflow-hidden">
+        <div className="canvas-grid pointer-events-none absolute inset-0" />
+
+        {enabled && frame ? (
+          <img
+            src={`data:image/jpeg;base64,${frame.data}`}
+            alt="Capture preview"
+            className="canvas-selection relative z-10 max-h-full max-w-full object-contain"
+            draggable={false}
+          />
+        ) : (
+          <div className="relative z-10 flex flex-col items-center gap-2 text-center">
+            <ImageIcon className="h-8 w-8 text-obs-muted" />
+            <div className="text-[13px] font-medium text-obs-text">{targetLabel}</div>
+            <div className="text-[11px] text-obs-dim">
+              {captureSize.width}×{captureSize.height} · {fps} fps · {formatBitrate(bitrate)}
+            </div>
+            {error ? (
+              <div className="max-w-sm rounded-md border border-obs-red/40 bg-obs-red/10 px-2 py-1.5 text-[11px] text-obs-red">
+                {error}
+              </div>
+            ) : (
+              <div className="text-[11px] text-obs-muted">
+                {enabled
+                  ? paused
+                    ? "Preview paused"
+                    : "Waiting for the capture…"
+                  : "Preview hidden"}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* The canvas outline, like OBS's red transform box around the capture. */}
+        {enabled && frame ? (
+          <div className="pointer-events-none absolute bottom-2 left-2 z-10 flex items-center gap-2 rounded bg-black/60 px-2 py-1 font-mono text-[10px] text-obs-text">
+            <span>{frame.width}</span>
+            <span className="text-obs-dim">×</span>
+            <span>{frame.height}</span>
+            <span className="text-obs-dim">preview</span>
+          </div>
+        ) : null}
+
+        {recording && stats ? (
+          <div className="pointer-events-none absolute right-2 top-2 z-10 flex items-center gap-3 rounded bg-black/60 px-2 py-1 font-mono text-[10px] text-obs-text">
+            <span>{stats.frames} frames</span>
+            <span>{formatBytes(stats.outputBytes)}</span>
+            {stats.droppedFrames > 0 ? (
+              <span className="text-obs-yellow">{stats.droppedFrames} dropped</span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function ControlBar({
+  recording,
+  busy,
+  canRecord,
+  elapsedMs,
+  onStart,
+  onStop,
+  targetLabel,
+  stats,
+}: {
+  recording: boolean;
+  busy: boolean;
+  canRecord: boolean;
+  elapsedMs: number;
+  onStart: () => void;
+  onStop: () => void;
+  targetLabel: string;
+  stats: RecordStats | null;
+}) {
+  return (
+    <section className="flex shrink-0 items-center gap-3 rounded-md border border-black/40 bg-obs-base px-3 py-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2 text-[11px] text-obs-dim">
+        <span
+          className={clsx(
+            "h-2 w-2 shrink-0 rounded-full",
+            recording ? "animate-rec-pulse bg-accent" : "bg-obs-muted"
+          )}
+        />
+        <span className="truncate">
+          {recording ? `Recording • ${formatDuration(elapsedMs)}` : "Ready"}
+        </span>
+        {!recording ? <span className="truncate text-obs-muted">· {targetLabel}</span> : null}
+        {recording && stats ? (
+          <span className="shrink-0 font-mono text-obs-muted">
+            {stats.videoWidth}×{stats.videoHeight}
+          </span>
+        ) : null}
+      </div>
+
+      {recording ? (
+        <button className="btn btn-primary min-w-[140px]" onClick={onStop} disabled={busy}>
+          <Square className="h-3.5 w-3.5" />
+          {busy ? "Finishing…" : "Stop recording"}
+        </button>
+      ) : (
+        <button
+          className="btn btn-primary min-w-[140px]"
+          onClick={onStart}
+          disabled={!canRecord || busy}
+        >
+          <Circle className="h-3.5 w-3.5 fill-current" />
+          {busy ? "Starting…" : "Start recording"}
+        </button>
+      )}
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------------------
+// Mixer: OBS's audio dock, with a live meter per channel
+// ---------------------------------------------------------------------------------------
+
+function MixerDock(props: {
+  settings: RecordSettings;
+  channels: MixerChannelState[];
+  channelFor: (id: MixerChannel) => MixerChannelState | null;
+  playbackDevices: AudioDeviceInfo[];
+  microphoneDevices: AudioDeviceInfo[];
+  onChannelEnabled: (id: MixerChannel, enabled: boolean) => void;
+  onChannelVolume: (id: MixerChannel, volume: number) => void;
+  onChannelMute: (id: MixerChannel, muted: boolean) => void;
+  onChannelDevice: (id: MixerChannel, deviceId: string) => void;
+}) {
+  const { settings, playbackDevices, microphoneDevices } = props;
+
+  return (
+    <section className="dock min-h-0 flex-1">
+      <div className="dock-header">
+        <span>Audio Mixer</span>
+        <Gauge className="h-3 w-3" />
+      </div>
+      <div className="dock-body flex flex-col gap-2">
+        {CHANNELS.map(({ id, label, icon: Icon }) => {
+          const live = props.channelFor(id);
+          const enabled = id === "desktopaudio" ? settings.systemAudio : settings.microphone;
+          const volume = id === "desktopaudio" ? settings.desktopVolume : settings.microphoneVolume;
+          const muted = id === "desktopaudio" ? settings.desktopMuted : settings.microphoneMuted;
+          const deviceId =
+            id === "desktopaudio" ? settings.desktopDeviceId : settings.microphoneDeviceId;
+          const devices = id === "desktopaudio" ? playbackDevices : microphoneDevices;
+
+          return (
+            <MixerChannel
+              key={id}
+              id={id}
+              label={label}
+              icon={Icon}
+              live={live}
+              enabled={enabled}
+              volume={volume}
+              muted={muted}
+              deviceId={deviceId}
+              devices={devices}
+              onEnabled={(value) => props.onChannelEnabled(id, value)}
+              onVolume={(value) => props.onChannelVolume(id, value)}
+              onMute={(value) => props.onChannelMute(id, value)}
+              onDevice={(value) => props.onChannelDevice(id, value)}
+            />
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function MixerChannel({
+  label,
+  icon: Icon,
+  live,
+  enabled,
+  volume,
+  muted,
+  deviceId,
+  devices,
+  onEnabled,
+  onVolume,
+  onMute,
+  onDevice,
+}: {
+  id: MixerChannel;
+  label: string;
+  icon: typeof Speaker;
+  live: MixerChannelState | null;
+  enabled: boolean;
+  volume: number;
+  muted: boolean;
+  deviceId: string;
+  devices: AudioDeviceInfo[];
+  onEnabled: (value: boolean) => void;
+  onVolume: (value: number) => void;
+  onMute: (value: boolean) => void;
+  onDevice: (value: string) => void;
+}) {
+  const peak = dbToMeter(live?.peakDb ?? null);
+  const hold = dbToMeter(live?.holdDb ?? null);
+  const clipping = (live?.peakDb ?? -96) >= -0.5;
+
+  return (
+    <div className="flex flex-col gap-1.5 rounded-md border border-black/30 bg-obs-surface p-2">
+      {/* channel header: name, on/off switch, mute */}
+      <div className="flex items-center gap-1.5">
+        <Icon className={clsx("h-3.5 w-3.5 shrink-0", enabled ? "text-obs-text" : "text-obs-muted")} />
+        <span
+          className={clsx(
+            "min-w-0 flex-1 truncate text-[12px] font-medium",
+            enabled ? "text-obs-text" : "text-obs-muted"
+          )}
+        >
+          {label}
+        </span>
+        <button
+          onClick={() => onMute(!muted)}
+          disabled={!enabled}
+          title={muted ? "Unmute" : "Mute"}
+          className={clsx(
+            "rounded p-1 transition-colors disabled:opacity-30",
+            muted ? "bg-obs-red/20 text-obs-red" : "text-obs-dim hover:bg-obs-raised hover:text-obs-text"
+          )}
+        >
+          {muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+        </button>
+        <button
+          role="switch"
+          aria-checked={enabled}
+          onClick={() => onEnabled(!enabled)}
+          title={enabled ? "Turn this channel off" : "Turn this channel on"}
+          className={clsx(
+            "relative h-4 w-7 shrink-0 rounded-full transition-colors",
+            enabled ? "bg-obs-blue" : "bg-obs-raised"
+          )}
+        >
+          <span
+            className={clsx(
+              "absolute top-0.5 h-3 w-3 rounded-full bg-white transition-all",
+              enabled ? "left-[14px]" : "left-0.5"
+            )}
+          />
+        </button>
+      </div>
+
+      {/* the meter: a full-width bar under the name, as in OBS's horizontal layout */}
+      <div className="relative h-2.5 overflow-hidden rounded-sm bg-obs-window">
+        <div
+          className="meter-gradient h-full transition-[width] duration-[66ms] ease-linear"
+          style={{ width: `${peak * 100}%`, opacity: enabled && !muted ? 1 : 0.25 }}
+        />
+        {hold > 0 ? (
+          <div
+            className="absolute top-0 h-full w-[2px] bg-white/80"
+            style={{ left: `calc(${hold * 100}% - 2px)` }}
+          />
+        ) : null}
+        {clipping ? <div className="absolute inset-0 bg-obs-red/30" /> : null}
+        {/* -18 dB and -6 dB marks, matching the OBS meter */}
+        <div className="pointer-events-none absolute inset-0">
+          <div className="absolute left-[81%] top-0 h-full w-px bg-black/40" />
+          <div className="absolute left-[93.75%] top-0 h-full w-px bg-black/40" />
+        </div>
+      </div>
+
+      {/* fader and dB readout */}
+      <div className="flex items-center gap-2">
+        <Headphones className="h-3 w-3 shrink-0 text-obs-muted" />
+        <input
+          type="range"
+          min={0}
+          max={2}
+          step={0.01}
+          value={volume}
+          disabled={!enabled}
+          onChange={(e) => onVolume(Number(e.target.value))}
+          className="h-1.5 flex-1 cursor-pointer appearance-none rounded-full bg-obs-raised accent-obs-blue disabled:cursor-not-allowed disabled:opacity-30"
+          title="Volume"
+        />
+        <span className="w-[62px] shrink-0 text-right font-mono text-[10px] text-obs-dim">
+          {muted ? "-inf dB" : formatDb(volume)}
+        </span>
+      </div>
+
+      {/* device picker */}
+      <select
+        className="select py-1 text-[11px]"
+        value={deviceId}
+        disabled={!enabled}
+        onChange={(e) => onDevice(e.target.value)}
+      >
+        <option value="">Default device</option>
+        {devices.map((d) => (
+          <option key={d.id} value={d.id}>
+            {d.name}
+            {d.isDefault ? " (default)" : ""}
+          </option>
+        ))}
+      </select>
+
+      {/* what is actually open right now */}
+      <div className="flex items-center gap-1 text-[10px] text-obs-muted">
+        <span
+          className={clsx(
+            "h-1.5 w-1.5 rounded-full",
+            live?.active ? "bg-obs-green" : enabled ? "bg-obs-yellow" : "bg-obs-muted"
+          )}
+        />
+        <span className="truncate">
+          {!enabled
+            ? "Off"
+            : live?.active
+              ? live.device ?? "Capturing"
+              : "Waiting for the device…"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function ControlsDock({
+  settings,
+  patch,
+  recording,
+  busy,
+  canRecord,
+  onStart,
+  onStop,
+  elapsedMs,
+  onPickOutputFile,
+}: {
+  settings: RecordSettings;
+  patch: (next: Partial<RecordSettings>) => void;
+  recording: boolean;
+  busy: boolean;
+  canRecord: boolean;
+  onStart: () => void;
+  onStop: () => void;
+  elapsedMs: number;
+  onPickOutputFile: () => void;
+}) {
+  return (
+    <section className="dock shrink-0">
+      <div className="dock-header">
+        <span>Controls</span>
+      </div>
+      <div className="dock-body flex flex-col gap-2">
+        <label className="flex flex-col gap-1">
+          <span className="label">Audio bitrate</span>
+          <select
+            className="select"
+            value={settings.audioBitrate}
+            onChange={(e) => patch({ audioBitrate: Number(e.target.value) })}
+            disabled={!settings.systemAudio && !settings.microphone}
+          >
+            {AUDIO_QUALITY.map((a) => (
+              <option key={a.value} value={a.value}>
+                {a.label}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label className="flex flex-col gap-1">
+          <span className="label">Output file</span>
+          <div className="flex gap-1">
+            <input
+              className="input flex-1 py-1 text-[11px]"
+              value={settings.outputPath}
+              placeholder="Automatic"
+              onChange={(e) => patch({ outputPath: e.target.value })}
+            />
+            <button className="btn px-2 py-1" onClick={onPickOutputFile} title="Choose file">
+              <FolderOpen className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </label>
+
+        {recording ? (
+          <button className="btn btn-primary w-full" onClick={onStop} disabled={busy}>
+            <Square className="h-3.5 w-3.5" />
+            {busy ? "Finishing…" : `Stop • ${formatDuration(elapsedMs)}`}
+          </button>
+        ) : (
+          <button
+            className="btn btn-primary w-full"
+            onClick={onStart}
+            disabled={!canRecord || busy}
+          >
+            <Circle className="h-3.5 w-3.5 fill-current" />
+            {busy ? "Starting…" : "Start recording"}
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// ---------------------------------------------------------------------------------------
+// Status bar
+// ---------------------------------------------------------------------------------------
+
+function StatusBar({
+  recording,
+  elapsedMs,
+  frames,
+  dropped,
+  outputBytes,
+  captureSize,
+  fps,
+  targetLabel,
+}: {
+  recording: boolean;
+  elapsedMs: number;
+  frames: number;
+  dropped: number;
+  outputBytes: number;
+  captureSize: { width: number; height: number };
+  fps: number;
+  targetLabel: string;
+}) {
+  return (
+    <footer className="flex h-7 shrink-0 items-center gap-3 border-t border-black/50 bg-obs-base px-2.5 font-mono text-[11px] text-obs-dim">
+      <span
+        className={clsx(
+          "flex items-center gap-1.5",
+          recording ? "text-accent-soft" : "text-obs-dim"
+        )}
+      >
+        <span
+          className={clsx(
+            "h-1.5 w-1.5 rounded-full",
+            recording ? "animate-rec-pulse bg-accent" : "bg-obs-muted"
+          )}
+        />
+        {recording ? "REC" : "LIVE"}
+      </span>
+      <span className="text-obs-muted">|</span>
+      <span>{recording ? formatDuration(elapsedMs) : "--:--"}</span>
+      <span className="text-obs-muted">|</span>
+      <span>
+        {captureSize.width}×{captureSize.height} @ {fps}
+      </span>
+      <span className="text-obs-muted">|</span>
+      <span className="truncate">{targetLabel}</span>
+
+      <span className="ml-auto flex items-center gap-3">
+        {recording ? (
+          <>
+            <span>{frames} frames</span>
+            <span>{formatBytes(outputBytes)}</span>
+            {dropped > 0 ? <span className="text-obs-yellow">{dropped} dropped</span> : null}
+          </>
+        ) : null}
+        <span className="flex items-center gap-1">
+          <Gauge className="h-3 w-3" />
+          CPU ok
+        </span>
+      </span>
+    </footer>
+  );
+}
+
+// ---------------------------------------------------------------------------------------
+// Settings tab
+// ---------------------------------------------------------------------------------------
+
 function SettingsTab({
   info,
   settings,
-  patch,
   outputDir,
   onPickOutputDir,
   onPickOutputFile,
@@ -758,7 +1466,6 @@ function SettingsTab({
 }: {
   info: AppInfo | null;
   settings: RecordSettings;
-  patch: (next: Partial<RecordSettings>) => void;
   outputDir: string;
   onPickOutputDir: () => void;
   onPickOutputFile: () => void;
@@ -769,149 +1476,116 @@ function SettingsTab({
   onOpenUpdater: () => void;
 }) {
   return (
-    <div className="flex flex-col gap-4">
-      <section className="card flex flex-col gap-3 p-4">
-        <h2 className="text-sm font-semibold">Output folder</h2>
-        <div className="flex items-center gap-2">
-          <input className="input flex-1" value={outputDir} readOnly />
-          <button className="btn" onClick={onPickOutputDir}>
-            <FolderOpen className="h-4 w-4" />
-            Browse…
-          </button>
+    <div className="mx-auto flex max-w-2xl flex-col gap-2">
+      <section className="dock">
+        <div className="dock-header">
+          <span>Output</span>
         </div>
-        <div className="flex items-center gap-2">
-          <span className="label flex-1">Default file</span>
-          <button className="btn" onClick={onPickOutputFile}>
-            Choose filename…
-          </button>
+        <div className="dock-body flex flex-col gap-2">
+          <label className="flex flex-col gap-1">
+            <span className="label">Output folder</span>
+            <div className="flex gap-1">
+              <input className="input flex-1" value={outputDir} readOnly />
+              <button className="btn" onClick={onPickOutputDir}>
+                <FolderOpen className="h-3.5 w-3.5" />
+                Browse…
+              </button>
+            </div>
+          </label>
+          <div className="flex items-center gap-2">
+            <span className="flex-1 text-[11px] text-obs-dim">
+              Recordings go here unless a file is set: {settings.outputPath || "automatic name"}
+            </span>
+            <button className="btn" onClick={onPickOutputFile}>
+              Choose filename…
+            </button>
+          </div>
         </div>
-        <p className="text-xs text-ink-400">
-          Recordings go here unless you set an explicit path: {settings.outputPath || "automatic"}
-        </p>
       </section>
 
-      <section className="card flex flex-col gap-3 p-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Sources</h2>
+      <section className="dock">
+        <div className="dock-header">
+          <span>Sources</span>
+        </div>
+        <div className="dock-body flex items-center gap-2">
+          <span className="flex-1 text-[11px] text-obs-dim">
+            Displays and windows are listed when the app starts; rescan if a window opened later.
+          </span>
           <button className="btn" onClick={onRefresh}>
-            <RefreshCw className="h-4 w-4" />
+            <RefreshCw className="h-3.5 w-3.5" />
             Rescan
           </button>
         </div>
-        <p className="text-xs text-ink-400">
-          Display and window lists refresh automatically when you open the Record tab; use
-          Rescan if a window was opened after VidST started.
-        </p>
       </section>
 
-      <section className="card flex flex-col gap-3 p-4">
-        <div className="flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Updates</h2>
-          <button className="btn" onClick={onOpenUpdater}>
-            <Download className="h-4 w-4" />
-            Updater
-          </button>
+      <section className="dock">
+        <div className="dock-header">
+          <span>Updates</span>
         </div>
-        <p className="text-xs text-ink-400">
-          VidST checks GitHub Releases for a newer build when it starts and can update itself
-          with a single restart.
-        </p>
-        <div className="flex items-center gap-2">
-          <button className="btn" onClick={onRunUpdateCheck} disabled={update.state === "checking"}>
-            {update.state === "checking" ? "Checking…" : "Check now"}
-          </button>
-          {update.state === "available" ? (
-            <button className="btn btn-primary" onClick={onInstall}>
-              Update to v{update.version}
+        <div className="dock-body flex flex-col gap-2">
+          <p className="text-[11px] text-obs-dim">
+            VidST checks GitHub Releases when it starts and can update itself with one restart.
+          </p>
+          <div className="flex items-center gap-2">
+            <button
+              className="btn"
+              onClick={onRunUpdateCheck}
+              disabled={update.state === "checking"}
+            >
+              {update.state === "checking" ? "Checking…" : "Check now"}
             </button>
-          ) : null}
+            {update.state === "available" ? (
+              <button className="btn btn-primary" onClick={onInstall}>
+                Update to v{update.version}
+              </button>
+            ) : null}
+            <button className="btn btn-ghost ml-auto" onClick={onOpenUpdater}>
+              <Download className="h-3.5 w-3.5" />
+              Updater
+            </button>
+          </div>
         </div>
       </section>
 
-      <section className="card flex flex-col gap-1 p-4 text-xs text-ink-400">
-        <div className="flex justify-between">
-          <span>Version</span>
-          <span className="text-ink-200">{info?.version ?? "dev"}</span>
+      <section className="dock">
+        <div className="dock-header">
+          <span>About</span>
         </div>
-        <div className="flex justify-between">
-          <span>Target</span>
-          <span className="text-ink-200">{info?.target ?? "web"}</span>
+        <div className="dock-body flex flex-col gap-1 text-[11px] text-obs-dim">
+          <div className="flex justify-between">
+            <span>Version</span>
+            <span className="font-mono text-obs-text">{info?.version ?? "dev"}</span>
+          </div>
+          <div className="flex justify-between">
+            <span>Target</span>
+            <span className="font-mono text-obs-text">{info?.target ?? "web"}</span>
+          </div>
         </div>
       </section>
     </div>
   );
 }
 
-function BottomBar({
-  recording,
-  busy,
-  canRecord,
-  elapsedMs,
-  onStart,
-  onStop,
-  onToggleAdvanced,
-  advancedOpen,
-  targetLabel,
-}: {
-  recording: boolean;
-  busy: boolean;
-  canRecord: boolean;
-  elapsedMs: number;
-  onStart: () => void;
-  onStop: () => void;
-  onToggleAdvanced: () => void;
-  advancedOpen: boolean;
-  targetLabel: string;
-}) {
-  return (
-    <footer className="flex h-16 shrink-0 items-center gap-3 border-t border-white/5 bg-ink-900 px-4">
-      <div className="flex items-center gap-2 text-xs text-ink-400">
-        <span className={clsx("h-2 w-2 rounded-full", recording ? "animate-rec-pulse bg-accent" : "bg-ink-600")} />
-        {recording ? `Recording • ${formatDuration(elapsedMs)}` : "Idle"}
-      </div>
-
-      <div className="mx-auto flex items-center gap-2">
-        {recording ? (
-          <button className="btn btn-primary" onClick={onStop} disabled={busy}>
-            <Square className="h-4 w-4" />
-            {busy ? "Finishing…" : "Stop recording"}
-          </button>
-        ) : (
-          <button className="btn btn-primary" onClick={onStart} disabled={!canRecord || busy}>
-            <Circle className="h-4 w-4 fill-current" />
-            {busy ? "Starting…" : "Start recording"}
-          </button>
-        )}
-        <span className="hidden text-xs text-ink-500 sm:inline">{targetLabel}</span>
-      </div>
-
-      <button
-        className={clsx("btn", advancedOpen && "border-accent/40 text-ink-100")}
-        onClick={onToggleAdvanced}
-      >
-        <ChevronDown className={clsx("h-4 w-4 transition-transform", advancedOpen && "rotate-180")} />
-        Output
-      </button>
-    </footer>
-  );
-}
+// ---------------------------------------------------------------------------------------
+// Bits and pieces
+// ---------------------------------------------------------------------------------------
 
 function ResultPanel({ result, onReveal }: { result: RecordingResult; onReveal: () => void }) {
   return (
-    <section className="card animate-slide-in flex items-center gap-4 p-4">
-      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-400">
-        <Check className="h-5 w-5" />
+    <section className="animate-slide-in flex shrink-0 items-center gap-3 rounded-md border border-obs-green/30 bg-obs-base px-3 py-2">
+      <div className="flex h-8 w-8 items-center justify-center rounded bg-obs-green/15 text-obs-green">
+        <Check className="h-4 w-4" />
       </div>
       <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium">{result.path}</div>
-        <div className="text-xs text-ink-400">
+        <div className="truncate text-[12px] font-medium">{result.path}</div>
+        <div className="text-[11px] text-obs-dim">
           {formatDuration(result.durationMs)} · {result.frames} frames ·{" "}
           {formatBytes(result.outputBytes)} · {result.width}×{result.height}
           {result.hasAudio ? " · AAC" : " · silent"}
         </div>
       </div>
       <button className="btn" onClick={onReveal}>
-        <FolderOpen className="h-4 w-4" />
+        <FolderOpen className="h-3.5 w-3.5" />
         Show in folder
       </button>
     </section>
@@ -920,53 +1594,9 @@ function ResultPanel({ result, onReveal }: { result: RecordingResult; onReveal: 
 
 function ErrorBanner({ message }: { message: string }) {
   return (
-    <div className="rounded-lg border border-accent/40 bg-accent/10 px-3 py-2 text-xs text-accent-soft">
+    <div className="shrink-0 rounded-md border border-obs-red/40 bg-obs-red/10 px-3 py-2 text-[11px] text-obs-red">
       {message}
     </div>
-  );
-}
-
-function Toggle({
-  checked,
-  onChange,
-  label,
-  hint,
-  icon,
-}: {
-  checked: boolean;
-  onChange: (value: boolean) => void;
-  label: string;
-  hint?: string;
-  icon?: React.ReactNode;
-}) {
-  return (
-    <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-white/5 bg-ink-800 px-3 py-2 transition-colors hover:bg-ink-700">
-      {icon ? <span className="text-ink-400">{icon}</span> : null}
-      <span className="flex flex-1 flex-col">
-        <span className="text-xs font-medium text-ink-100">{label}</span>
-        {hint ? <span className="text-[11px] text-ink-400">{hint}</span> : null}
-      </span>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={(e) => {
-          e.preventDefault();
-          onChange(!checked);
-        }}
-        className={clsx(
-          "relative h-5 w-9 shrink-0 rounded-full transition-colors",
-          checked ? "bg-accent" : "bg-ink-600"
-        )}
-      >
-        <span
-          className={clsx(
-            "absolute top-0.5 h-4 w-4 rounded-full bg-white transition-all",
-            checked ? "left-[18px]" : "left-0.5"
-          )}
-        />
-      </button>
-    </label>
   );
 }
 
@@ -988,16 +1618,16 @@ function UpdaterDialog({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
-      <div className="card animate-slide-in w-full max-w-md p-5">
-        <div className="mb-4 flex items-center justify-between">
-          <h2 className="text-sm font-semibold">Updates</h2>
+      <div className="animate-slide-in w-full max-w-md rounded-md border border-black/50 bg-obs-base p-4">
+        <div className="mb-3 flex items-center justify-between">
+          <h2 className="text-[13px] font-semibold">Updates</h2>
           <button className="btn-icon" onClick={onClose}>
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex flex-col gap-3 text-sm">
-          <p className="text-xs text-ink-400">
+        <div className="flex flex-col gap-3 text-[12px]">
+          <p className="text-[11px] text-obs-dim">
             VidST looks for new releases on GitHub and installs them for you.
           </p>
 
@@ -1008,17 +1638,17 @@ function UpdaterDialog({
           ) : null}
 
           {update.state === "checking" ? (
-            <div className="text-xs text-ink-300">Checking GitHub Releases…</div>
+            <div className="text-[11px] text-obs-dim">Checking GitHub Releases…</div>
           ) : null}
 
           {update.state === "available" ? (
             <div className="flex flex-col gap-2">
-              <div className="text-ink-100">
+              <div>
                 Version <span className="font-mono text-accent">{update.version}</span> is
                 available.
               </div>
               {update.notes ? (
-                <p className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg bg-ink-800 p-2 text-xs text-ink-300">
+                <p className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded bg-obs-window p-2 text-[11px] text-obs-dim">
                   {update.notes}
                 </p>
               ) : null}
@@ -1031,26 +1661,26 @@ function UpdaterDialog({
 
           {update.state === "downloading" ? (
             <div className="flex flex-col gap-2">
-              <div className="h-1.5 overflow-hidden rounded-full bg-ink-700">
+              <div className="h-1.5 overflow-hidden rounded-full bg-obs-surface">
                 <div
                   className="h-full rounded-full bg-accent transition-[width]"
                   style={{ width: `${percent ?? 30}%` }}
                 />
               </div>
-              <div className="text-xs text-ink-400">
+              <div className="text-[11px] text-obs-dim">
                 {percent !== null ? `${percent}%` : "Downloading…"}
               </div>
             </div>
           ) : null}
 
           {update.state === "ready" ? (
-            <div className="text-xs text-emerald-400">
+            <div className="text-[11px] text-obs-green">
               Installing — VidST will restart automatically.
             </div>
           ) : null}
 
           {update.state === "error" ? (
-            <div className="text-xs text-accent-soft">{update.error}</div>
+            <div className="text-[11px] text-obs-red">{update.error}</div>
           ) : null}
         </div>
       </div>

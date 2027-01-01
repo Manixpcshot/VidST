@@ -9,8 +9,31 @@ export interface RecordSettings {
   audioBitrate: number;
   systemAudio: boolean;
   microphone: boolean;
+  desktopDeviceId: string;
+  microphoneDeviceId: string;
+  /** Linear gain, 0.0 ..= 2.0 (1.0 is 0 dB). */
+  desktopVolume: number;
+  microphoneVolume: number;
+  desktopMuted: boolean;
+  microphoneMuted: boolean;
   cursor: boolean;
   outputPath: string;
+}
+
+/** The mixer channels, matching the Rust `MixerChannel` enum. */
+export type MixerChannel = "desktopaudio" | "microphone";
+
+export interface MixerChannelState {
+  channel: MixerChannel;
+  label: string;
+  volume: number;
+  muted: boolean;
+  /** Current peak in dBFS, or null for silence. */
+  peakDb: number | null;
+  holdDb: number | null;
+  active: boolean;
+  device: string | null;
+  inputPeakDb: number | null;
 }
 
 export interface MonitorInfo {
@@ -45,6 +68,16 @@ export interface RecordStats {
   audioPeak: number;
   videoWidth: number;
   videoHeight: number;
+  channels: MixerChannelState[];
+}
+
+/** One frame of the studio preview, pushed by the `preview-frame` event. */
+export interface PreviewFrame {
+  width: number;
+  height: number;
+  /** Base64-encoded JPEG. */
+  data: string;
+  timestamp: number;
 }
 
 export interface RecordingResult {

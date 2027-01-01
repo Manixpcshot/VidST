@@ -31,7 +31,7 @@ use windows_capture::settings::{
 };
 use windows_capture::window::Window;
 
-use crate::audio::{self, AudioCapture};
+use crate::audio;
 use crate::format::{
     CaptureTarget, MonitorInfo, RecordSettings, RecordStats, RecordingResult, WindowInfo,
 };
@@ -170,7 +170,6 @@ struct FrameBuffer {
 /// Live handles of a running recording.
 pub struct Recorder {
     control: Option<CaptureControl<Handler, String>>,
-    audio: Option<AudioCapture>,
     pipeline: Option<JoinHandle<()>>,
     encoder: Arc<Mutex<Option<VideoEncoder>>>,
     shared: Arc<Shared>,
@@ -181,7 +180,8 @@ pub struct Recorder {
 
 impl Recorder {
     /// Starts capturing and encoding. Frames start landing in the output file immediately.
-    pub fn start(settings: RecordSettings) -> Result<Self, String> {
+    /// Starts capturing and encoding. Audio blocks come from the shared mixer through `audio`.
+    pub fn start(settings: RecordSettings, audio: Option<Receiver<Vec<i16>>>) -> Result<Self, String> {
         if settings.output_path.trim().is_empty() {
             return Err("no output path given".into());
         }
@@ -196,24 +196,10 @@ impl Recorder {
         let shared = Arc::new(Shared::new());
         let encoder: Arc<Mutex<Option<VideoEncoder>>> = Arc::new(Mutex::new(None));
 
-        // ---- audio: WASAPI thread -> bounded channel -> the pipeline thread ---------------
-        let wants_audio = settings.system_audio || settings.microphone;
-        let mut audio: Option<AudioCapture> = None;
-        let mut audio_rx: Option<Receiver<Vec<i16>>> = None;
-
-        if wants_audio {
-            // 512 blocks of 10 ms = ~5 s of slack. A full channel blocks the capture thread,
-            // which is the back-pressure that keeps audio in step with the video clock.
-            let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(512);
-            match AudioCapture::start(settings.system_audio, settings.microphone, tx) {
-                Ok(capture) => {
-                    audio_rx = Some(rx);
-                    audio = Some(capture);
-                }
-                Err(e) => eprintln!("[vidst] audio disabled: {e}"),
-            }
-        }
+        // Audio is captured by the always-on mixer in `audio.rs`, which also drives the
+        // meters in the studio UI; here we only consume the blocks it hands over.
         let has_audio = audio.is_some();
+        let audio_rx = audio;
 
         // ---- capture ---------------------------------------------------------------------
         let item = resolve_item(&settings)?;
@@ -258,7 +244,7 @@ impl Recorder {
         let deadline = Instant::now() + Duration::from_secs(5);
         while shared.video_size().0 == 0 && Instant::now() < deadline {
             if let Some(failure) = shared.failure.lock().clone() {
-                stop_threads(Some(control), audio, pipeline, encoder.clone(), &shared);
+                stop_threads(Some(control), pipeline, encoder.clone(), &shared);
                 return Err(failure);
             }
             thread::sleep(Duration::from_millis(25));
@@ -270,13 +256,12 @@ impl Recorder {
                  minimized, or blocked by Windows"
                     .to_string()
             });
-            stop_threads(Some(control), audio, pipeline, encoder.clone(), &shared);
+            stop_threads(Some(control), pipeline, encoder.clone(), &shared);
             return Err(failure);
         }
 
         Ok(Self {
             control: Some(control),
-            audio,
             pipeline: Some(pipeline),
             encoder,
             shared,
@@ -299,6 +284,7 @@ impl Recorder {
             audio_peak: self.shared.peak(),
             video_width: width,
             video_height: height,
+            channels: Vec::new(),
         }
     }
 
@@ -315,15 +301,11 @@ impl Recorder {
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }
-        // 2. Stop audio capture so nothing else is queued.
-        if let Some(mut audio) = self.audio.take() {
-            audio.stop();
-        }
-        // 3. End the pipeline thread, which releases the encoder.
+        // 2. End the pipeline thread, which releases the encoder.
         if let Some(thread) = self.pipeline.take() {
             let _ = thread.join();
         }
-        // 4. Finish the encoder: this drains both streams and finalises the MP4.
+        // 3. Finish the encoder: this drains both streams and finalises the MP4.
         let encoder = self.encoder.lock().take();
         if let Some(encoder) = encoder {
             encoder
@@ -371,9 +353,6 @@ impl Drop for Recorder {
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }
-        if let Some(mut audio) = self.audio.take() {
-            audio.stop();
-        }
         if let Some(thread) = self.pipeline.take() {
             let _ = thread.join();
         }
@@ -386,7 +365,6 @@ impl Drop for Recorder {
 /// Stops everything when start-up fails, so no thread outlives the error.
 fn stop_threads(
     control: Option<CaptureControl<Handler, String>>,
-    audio: Option<AudioCapture>,
     pipeline: JoinHandle<()>,
     encoder: Arc<Mutex<Option<VideoEncoder>>>,
     shared: &Shared,
@@ -394,9 +372,6 @@ fn stop_threads(
     shared.running.store(false, Ordering::Relaxed);
     if let Some(control) = control {
         let _ = control.stop();
-    }
-    if let Some(mut audio) = audio {
-        audio.stop();
     }
     let _ = pipeline.join();
     if let Some(encoder) = encoder.lock().take() {
