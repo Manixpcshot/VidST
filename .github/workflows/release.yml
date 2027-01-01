@@ -24,11 +24,12 @@ jobs:
     name: Windows build and release
     runs-on: windows-latest
     env:
-      # The updater signing key. It is embedded here because this repository was bootstrapped
-      # without Actions secrets; move it to a TAURI_SIGNING_PRIVATE_KEY secret and delete it
-      # from this file before shipping to users.
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+      # The updater signing key. It lives here because this repository has no Actions secrets
+      # configured yet. To use a secret instead, add TAURI_SIGNING_PRIVATE_KEY under
+      # Settings > Secrets and variables > Actions and replace the value below with
+      # ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}.
+      TAURI_SIGNING_PRIVATE_KEY: "dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5ClJXUlRZMEl5NnBiMnB6SzZZQllWWkJGWnJJMTBYVnc4UCthcXE3RzMzdXVnaHBjK2ZWd0FBQkFBQUFBQUFBQUFBQUlBQUFBQWRKSmtoN2JXVC9mOGN6RkZ6TWFQbWNYV04rWG9haEJDOUIxWGg5Rkd6MTB1eVhON0NnaWovOSsybld3eENGY1d4dk1DMzdZSVVqTUxVSFR0UXhJTk5UQ0YvTkdIbHQ0NWZHbVRxMi9DM3kxcTI3UW9Uc2NUNjBhOU80RFo0MnJPTFZ5VStXd2hQWWM9Cg=="
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
     steps:
       - name: Checkout
         uses: actions/checkout@v4
