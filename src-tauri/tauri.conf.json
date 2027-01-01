@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "VidST",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "identifier": "com.manixpcshot.vidst",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -32,10 +32,12 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "createUpdaterArtifacts": true,
     "publisher": "Manixpcshot",
-    "copyright": "Copyright © 2027 Manixpcshot",
+    "copyright": "Copyright \u00a9 2027 Manixpcshot",
     "shortDescription": "Screen recording studio",
     "longDescription": "VidST records the desktop, a display or a single window to MP4 with hardware H.264 video and AAC audio.",
     "category": "Productivity",
@@ -52,7 +54,9 @@
       },
       "nsis": {
         "installMode": "currentUser",
-        "languages": ["English"],
+        "languages": [
+          "English"
+        ],
         "displayLanguageSelector": false
       }
     }

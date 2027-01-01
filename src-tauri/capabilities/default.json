@@ -12,6 +12,7 @@
     "core:window:allow-set-title",
     "dialog:default",
     "opener:default",
-    "updater:default"
+    "updater:default",
+    "process:default"
   ]
 }
