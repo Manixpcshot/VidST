@@ -1,7 +1,7 @@
 {
   "name": "vidst",
   "private": true,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "description": "VidST - a modern screen recording studio with a WebView UI, inspired by OBS Studio and ShareX.",
   "scripts": {

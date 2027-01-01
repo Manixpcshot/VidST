@@ -25,6 +25,8 @@ pub const CHANNELS: u16 = 2;
 const BLOCK_FRAMES: usize = SAMPLE_RATE as usize / 100;
 /// Samples per mixing block (frames × channels).
 const BLOCK_SAMPLES: usize = BLOCK_FRAMES * CHANNELS as usize;
+/// Wall-clock duration of one mixing block.
+const BLOCK_DURATION: Duration = Duration::from_millis(10);
 /// How long a source may deliver nothing before silence is manufactured for it. A loopback
 /// endpoint sends nothing at all while the desktop is quiet, which would otherwise stall the
 /// mix and (because the encoder stamps audio by sample count) pull the sound out of step.
@@ -131,16 +133,21 @@ impl AudioCapture {
                     let blocks = blocks.min(8);
 
                     if blocks == 0 {
-                        // Nothing ready yet: wait instead of spinning.
-                        if sources.iter().all(|s| s.kind == SourceKind::System) {
-                            thread::sleep(Duration::from_millis(5));
-                        } else {
+                        // Wait for a block rather than spinning. The loopback has no event, so
+                        // sleep exactly one block: that keeps the hand-over aligned with the
+                        // encoder's clock instead of holding a multi-block backlog.
+                        let has_event = sources.iter().any(|s| s.event.is_some());
+                        if has_event {
                             for source in sources.iter() {
-                                let _ = source.event.wait_for_event(10);
+                                if let Some(event) = source.event.as_ref() {
+                                    let _ = event.wait_for_event(10);
+                                }
                             }
+                        } else {
+                            thread::sleep(BLOCK_DURATION);
                         }
-                        // After a while without data, top the sources up with silence so the
-                        // loop keeps producing blocks at real time.
+                        // A quiet desktop produces nothing on loopback; fill in silence after a
+                        // short while so audio keeps pace with video.
                         if sources.iter().all(|s| s.quiet_for() >= SILENCE_AFTER) {
                             for source in sources.iter_mut() {
                                 source.push_silence();
@@ -198,7 +205,9 @@ struct Speaker {
     kind: SourceKind,
     client: AudioClient,
     capture: wasapi::AudioCaptureClient,
-    event: wasapi::Handle,
+    /// Only event-driven streams get a handle; `SetEventHandle` is not meant for the polling
+    /// loopback stream and can fail there.
+    event: Option<wasapi::Handle>,
     /// Raw bytes read from the device, waiting to be turned into floats.
     raw: VecDeque<u8>,
     /// Float samples waiting to be mixed, in interleaved stereo.
@@ -244,7 +253,11 @@ impl Speaker {
         client
             .initialize_client(&format, Direction::Capture, mode, None)
             .map_err(|e| e.to_string())?;
-        let event = client.set_get_eventhandle().map_err(|e| e.to_string())?;
+
+        let event = match kind {
+            SourceKind::Microphone => Some(client.set_get_eventhandle().map_err(|e| e.to_string())?),
+            SourceKind::System => None,
+        };
         let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
         client.start_stream().map_err(|e| e.to_string())?;
 
