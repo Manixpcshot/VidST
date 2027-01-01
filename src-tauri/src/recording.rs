@@ -297,13 +297,13 @@ impl TryInto<GraphicsCaptureItemType> for CaptureItem {
             CaptureItem::Monitor(monitor) => {
                 let item: GraphicsCaptureItemType = monitor
                     .try_into()
-                    .map_err(|e: windows_capture::monitor::Error| e.to_string())?;
+                    .map_err(|e: windows_capture::windows_core::Error| e.to_string())?;
                 Ok(item)
             }
             CaptureItem::Window(window) => {
                 let item: GraphicsCaptureItemType = window
                     .try_into()
-                    .map_err(|e: windows_capture::window::Error| e.to_string())?;
+                    .map_err(|e: windows_capture::windows_core::Error| e.to_string())?;
                 Ok(item)
             }
         }
