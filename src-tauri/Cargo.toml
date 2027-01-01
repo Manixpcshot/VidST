@@ -1,6 +1,6 @@
 [package]
 name = "vidst"
-version = "1.0.1"
+version = "1.0.2"
 description = "VidST — a modern screen recording studio"
 authors = ["Manixpcshot"]
 edition = "2021"

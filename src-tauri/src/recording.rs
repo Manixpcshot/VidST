@@ -186,6 +186,10 @@ impl Recorder {
     pub fn stats(&self) -> RecordStats {
         let mut stats = self.stats.lock().clone();
         stats.elapsed_ms = self.started.elapsed().as_millis() as u64;
+        // The MP4 is written as we go, so the size on disk tracks the recording live.
+        stats.output_bytes = std::fs::metadata(&self.output_path)
+            .map(|m| m.len())
+            .unwrap_or(stats.output_bytes);
         stats
     }
 
