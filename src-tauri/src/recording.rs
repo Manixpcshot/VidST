@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use windows_capture::capture::{CaptureControl, Context, GraphicsCaptureApiHandler};
 use windows_capture::encoder::{
-    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoRateControl,
-    VideoSettingsBuilder, VideoSettingsSubType,
+    AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
+    VideoSettingsSubType,
 };
 use windows_capture::frame::Frame;
 use windows_capture::graphics_capture_api::InternalCaptureControl;
@@ -143,6 +143,13 @@ impl Shared {
     fn set_peak(&self, value: f32) {
         self.audio_peak
             .store(value.clamp(0.0, 1.0).to_bits() as u64, Ordering::Relaxed);
+    }
+
+    /// Locks in the video size. The capture callback sets it from the first frame, and the
+    /// pipeline sets the even-rounded value the encoder was configured with.
+    fn set_video_size(&self, width: u32, height: u32) {
+        self.width.store(width as u64, Ordering::Relaxed);
+        self.height.store(height as u64, Ordering::Relaxed);
     }
 
     fn video_size(&self) -> (u32, u32) {
@@ -329,6 +336,21 @@ impl Recorder {
         }
 
         let stats = self.stats();
+
+        // Media Foundation leaves a valid container header even when the encode produced
+        // nothing, which a player then refuses to open. Say so plainly instead of handing over
+        // a file that cannot be played.
+        if stats.output_bytes == 0 {
+            return Err(
+                "the recording finished but the file is empty: the encoder produced no output"
+                    .into(),
+            );
+        }
+        if stats.frames == 0 {
+            return Err(
+                "no frame reached the encoder, so the file has no video track".into(),
+            );
+        }
 
         Ok(RecordingResult {
             path: self.output_path.clone(),
@@ -540,8 +562,28 @@ fn spawn_pipeline(
 ) -> JoinHandle<()> {
     let fps = fps.max(1);
     thread::spawn(move || {
+        // The encoder must be built with the exact size the buffers will have: Media
+        // Foundation rejects a sample whose size differs from the stream it was configured
+        // with (`E_INVALIDARG`) and leaves a file no player can open. The first frame decides
+        // the size, so wait for it instead of guessing.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if shared.video_size().0 > 0 {
+                break;
+            }
+            if shared.failure.lock().is_some() {
+                return;
+            }
+            if Instant::now() >= deadline {
+                shared.fail("no video frame arrived before the encoder started".into());
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
         let (width, height) = shared.video_size();
-        let (width, height) = (even(width).max(2), even(height).max(2));
+        let width = even(width).max(2);
+        let height = even(height).max(2);
         match create_encoder(&settings, width, height, fps) {
             Ok(new_encoder) => *encoder.lock() = Some(new_encoder),
             Err(e) => {
@@ -549,6 +591,7 @@ fn spawn_pipeline(
                 return;
             }
         }
+        shared.set_video_size(width, height);
 
         let frame_period = Duration::from_millis(1000 / fps as u64);
         // One frame step in 100 ns ticks, rounded so the clock never drifts.
@@ -625,6 +668,14 @@ fn spawn_pipeline(
                 continue;
             };
 
+            // A buffer that does not match the configured stream would be rejected with
+            // E_INVALIDARG; drop and count it instead.
+            if frame.width != width || frame.height != height {
+                shared.dropped.fetch_add(1, Ordering::Relaxed);
+                frame_ticks += ticks_per_frame;
+                continue;
+            }
+
             match encoder.send_frame_buffer(&frame.pixels, frame_ticks as i64) {
                 Ok(()) => {
                     shared.encoded.fetch_add(1, Ordering::Relaxed);
@@ -650,12 +701,12 @@ fn create_encoder(
     let height = even(height).max(2);
     let bitrate = settings.video_bitrate.max(500_000);
 
+    // Keep to the settings the library's own examples use: the container, H.264 profile and
+    // rate control are then whatever Media Foundation defaults to for the machine.
     let video = VideoSettingsBuilder::new(width, height)
         .sub_type(VideoSettingsSubType::H264)
         .bitrate(bitrate)
-        .frame_rate(fps.clamp(1, 120))
-        // Variable bitrate keeps the file small when the screen is mostly still.
-        .rate_control(VideoRateControl::PeakConstrainedVariableBitrate { peak: bitrate });
+        .frame_rate(fps.clamp(1, 120));
 
     let audio = if settings.system_audio || settings.microphone {
         AudioSettingsBuilder::new()
