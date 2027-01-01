@@ -36,11 +36,11 @@ const CUSHION: usize = SAMPLE_RATE as usize / 100 * CHANNELS as usize;
 /// How far an input may run ahead of the clock before the excess is dropped: more than this is
 /// delay nobody needs, left by a stall or by a device a little faster than the PC.
 const MAX_LATENCY: usize = SAMPLE_RATE as usize / 10 * CHANNELS as usize;
-/// Bound on what a single input may buffer, so a stalled mixer cannot grow memory.
-const MAX_BUFFERED: usize = SAMPLE_RATE as usize * CHANNELS as usize * 2;
-/// Blocks longer than this (a stalled mixer) place the audio at the end of the block, in its
-/// own time, instead of at the start where it would be seconds early.
-const MAX_IN_TIME: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
+/// Bound on what a single input may hold: half a second.
+const MAX_BUFFERED: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
+/// What one wake-up of an endpoint can deliver, about 10 ms. The mixer keeps a cushion on top of
+/// it, and treats anything beyond that as real delay worth giving back.
+const BURST: usize = SAMPLE_RATE as usize * CHANNELS as usize / 100;
 /// A gap in the capture stream at least this long means the endpoint had nothing to give: the
 /// meter drops to zero instead of holding the last packet's level.
 const SILENT_AFTER: Duration = Duration::from_millis(50);
@@ -830,16 +830,9 @@ fn mix_loop(shared: Arc<EngineShared>) {
         if frames_due == 0 {
             continue;
         }
+        // Everything the clock calls for goes out: the number of samples sent *is* the audio's
+        // clock, so dropping any of them would leave the track shorter than the video.
         produced = due;
-        // A stall longer than a second is history, not audio: catch up by at most that much.
-        // Only an actual catch-up is cut — never the first block, which bounds how far the
-        // audio may run ahead of the picture — so a recording of a fraction of a second keeps
-        // its whole audio track instead of losing the tail with the video.
-        let frames_due = if produced > 0 {
-            frames_due.min(SAMPLE_RATE as u64)
-        } else {
-            frames_due
-        };
         let samples = frames_due as usize * CHANNELS as usize;
 
         mix_block(&shared, samples, &mut mix, &mut backlogs);
@@ -908,7 +901,7 @@ fn mix_block(shared: &EngineShared, samples: usize, out: &mut Vec<f32>, backlogs
         // A block longer than an input can hold follows a stall of the mixer (a disk that did
         // not answer): what is left is the newest sound, which goes at the block's end, in its
         // time, instead of at the start where it would be seconds early.
-        let at = if samples > MAX_IN_TIME { samples - take } else { 0 };
+        let at = if samples > MAX_BUFFERED { samples - take } else { 0 };
         for (slot, sample) in (at..).zip(buf.drain(..take)) {
             out[slot] += sample;
         }
@@ -923,7 +916,9 @@ fn mix_block(shared: &EngineShared, samples: usize, out: &mut Vec<f32>, backlogs
             backlog.stretch = 0;
         }
         if backlog.mixed >= SAMPLE_RATE as usize * CHANNELS as usize {
-            let extra = if backlog.least > CUSHION + 2 * CUSHION {
+            // Only a real delay: each cut takes a piece out of the sound, and a little more than
+            // a cushion and a burst is what an input that has just started can hold.
+            let extra = if backlog.least > CUSHION + 2 * BURST {
                 backlog.least - CUSHION
             } else {
                 0
@@ -937,7 +932,7 @@ fn mix_block(shared: &EngineShared, samples: usize, out: &mut Vec<f32>, backlogs
             // not heard.
             backlog.stretch = match backlog.least {
                 least if least < CUSHION / 2 => 1,
-                least if extra == 0 && least > CUSHION + CUSHION / 2 => -1,
+                least if extra == 0 && least > CUSHION + BURST / 2 => -1,
                 _ => 0,
             };
             backlog.least = usize::MAX;
