@@ -30,7 +30,7 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let output_dir = default_output_dir();
+        let output_dir = initial_output_dir();
         Self {
             recorder: Arc::new(Mutex::new(None)),
             output_dir: Mutex::new(output_dir),
@@ -39,7 +39,7 @@ impl Default for AppState {
 }
 
 /// `Videos/VidST` inside the user's home, or the temp folder as a fallback.
-fn default_output_dir() -> String {
+fn initial_output_dir() -> String {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());

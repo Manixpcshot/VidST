@@ -294,8 +294,18 @@ impl TryInto<GraphicsCaptureItemType> for CaptureItem {
 
     fn try_into(self) -> Result<GraphicsCaptureItemType, Self::Error> {
         match self {
-            CaptureItem::Monitor(monitor) => monitor.try_into().map_err(|e| e.to_string()),
-            CaptureItem::Window(window) => window.try_into().map_err(|e| e.to_string()),
+            CaptureItem::Monitor(monitor) => {
+                let item: GraphicsCaptureItemType = monitor
+                    .try_into()
+                    .map_err(|e: windows_capture::monitor::Error| e.to_string())?;
+                Ok(item)
+            }
+            CaptureItem::Window(window) => {
+                let item: GraphicsCaptureItemType = window
+                    .try_into()
+                    .map_err(|e: windows_capture::window::Error| e.to_string())?;
+                Ok(item)
+            }
         }
     }
 }
