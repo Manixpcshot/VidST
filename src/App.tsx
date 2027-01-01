@@ -137,11 +137,17 @@ export function App() {
     pollRef.current = window.setInterval(async () => {
       try {
         const next = await api.recordingStats();
-        if (next) setStats(next);
+        if (next) {
+          setStats(next);
+        } else {
+          // The backend finished on its own (an error, or the window closed).
+          setRecording(false);
+        }
       } catch {
-        /* recording stopped underneath us */
+        /* the recording stopped underneath us */
+        setRecording(false);
       }
-    }, 250);
+    }, 200);
 
     return () => {
       if (pollRef.current) window.clearInterval(pollRef.current);
@@ -203,12 +209,13 @@ export function App() {
     setError(null);
     setResult(null);
     setBusy(true);
+    setStats(null);
     try {
       await api.startRecording(settings);
       setRecording(true);
-      setStats(null);
     } catch (e) {
       setError(String(e));
+      setRecording(false);
     } finally {
       setBusy(false);
     }
@@ -487,8 +494,9 @@ function PreviewPanel({
             <div className="mt-2 inline-flex items-center gap-2 rounded-full bg-black/50 px-3 py-1">
               <span className="h-2.5 w-2.5 animate-rec-pulse rounded-full bg-accent" />
               <span className="font-mono text-lg tabular-nums">
-                {formatDuration(stats?.elapsedMs ?? 0)}
+                {stats ? formatDuration(stats.elapsedMs) : "0:00"}
               </span>
+              {!stats ? <span className="text-xs text-ink-400">starting…</span> : null}
             </div>
           ) : (
             <span className="chip mt-2">Ready to record</span>
@@ -866,12 +874,12 @@ function BottomBar({
         {recording ? (
           <button className="btn btn-primary" onClick={onStop} disabled={busy}>
             <Square className="h-4 w-4" />
-            Stop recording
+            {busy ? "Finishing…" : "Stop recording"}
           </button>
         ) : (
           <button className="btn btn-primary" onClick={onStart} disabled={!canRecord || busy}>
             <Circle className="h-4 w-4 fill-current" />
-            Start recording
+            {busy ? "Starting…" : "Start recording"}
           </button>
         )}
         <span className="hidden text-xs text-ink-500 sm:inline">{targetLabel}</span>

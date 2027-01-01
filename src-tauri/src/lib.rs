@@ -1,7 +1,12 @@
 //! VidST — a screen recording studio for Windows.
 //!
 //! The Rust side owns capture, encoding and updates; the WebView UI drives it through the
-//! commands in [`commands`].
+//! commands below.
+//!
+//! Every command that touches the Windows capture or audio stack runs on a blocking-friendly
+//! thread, never on the Tauri IPC thread: enumerating displays loads COM and creates a
+//! `Direct3D11` device, and starting a recording creates an encoder — both take long enough to
+//! freeze the window if they run where the IPC call lands.
 
 pub mod audio;
 pub mod format;
@@ -30,21 +35,34 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
-        let output_dir = initial_output_dir();
         Self {
             recorder: Arc::new(Mutex::new(None)),
-            output_dir: Mutex::new(output_dir),
+            output_dir: Mutex::new(initial_output_dir()),
         }
     }
 }
 
-/// `Videos/VidST` inside the user's home, or the temp folder as a fallback.
+/// `Videos/VidST` inside the user's home.
 fn initial_output_dir() -> String {
     let home = std::env::var("USERPROFILE")
         .or_else(|_| std::env::var("HOME"))
         .unwrap_or_else(|_| ".".to_string());
-    let dir = std::path::Path::new(&home).join("Videos").join("VidST");
-    dir.to_string_lossy().to_string()
+    std::path::Path::new(&home)
+        .join("Videos")
+        .join("VidST")
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Runs `work` on a blocking thread so a slow Windows call cannot freeze the WebView.
+async fn blocker<T, F>(work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -58,20 +76,23 @@ fn app_info() -> AppInfo {
 }
 
 #[tauri::command]
-fn list_monitors() -> Vec<MonitorInfo> {
-    recording::list_monitors()
+async fn list_monitors() -> Result<Vec<MonitorInfo>, String> {
+    blocker(|| Ok(recording::list_monitors())).await
 }
 
 #[tauri::command]
-fn list_windows() -> Vec<WindowInfo> {
-    recording::list_windows()
+async fn list_windows() -> Result<Vec<WindowInfo>, String> {
+    blocker(|| Ok(recording::list_windows())).await
 }
 
 #[tauri::command]
-fn list_audio_devices() -> Vec<AudioDeviceInfo> {
-    let mut devices = audio::list_output_devices();
-    devices.extend(audio::list_input_devices());
-    devices
+async fn list_audio_devices() -> Result<Vec<AudioDeviceInfo>, String> {
+    blocker(|| {
+        let mut devices = audio::list_output_devices();
+        devices.extend(audio::list_input_devices());
+        Ok(devices)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -94,29 +115,31 @@ fn is_recording(state: State<'_, AppState>) -> bool {
 }
 
 #[tauri::command]
-fn start_recording(
+async fn start_recording(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     settings: RecordSettings,
 ) -> Result<(), String> {
-    let mut slot = state.recorder.lock();
-    if slot.is_some() {
+    let slot = state.recorder.clone();
+    if slot.lock().is_some() {
         return Err("a recording is already running".into());
     }
 
     let mut settings = settings;
     if settings.output_path.trim().is_empty() {
-        let stamp = chrono_stamp();
-        settings.output_path = std::path::Path::new(&state.output_dir.lock().clone())
-            .join(format!("VidST-{stamp}.mp4"))
+        let dir = state.output_dir.lock().clone();
+        let _ = std::fs::create_dir_all(&dir);
+        settings.output_path = std::path::Path::new(&dir)
+            .join(format!("{}.mp4", default_file_stem()))
             .to_string_lossy()
             .to_string();
     }
 
-    let recorder = Recorder::start(settings)?;
+    // Building the encoder and the capture session takes a few hundred milliseconds; keep it
+    // off the IPC thread.
+    let recorder = blocker(move || Recorder::start(settings)).await?;
     let stats = recorder.stats();
-    *slot = Some(recorder);
-    drop(slot);
+    *slot.lock() = Some(recorder);
 
     let _ = app.emit("record-started", stats);
     Ok(())
@@ -125,31 +148,56 @@ fn start_recording(
 /// Polled by the UI while recording to drive the timer, meter and counters.
 #[tauri::command]
 fn recording_stats(state: State<'_, AppState>) -> Option<RecordStats> {
-    let slot = state.recorder.lock();
-    slot.as_ref().map(Recorder::stats)
+    state.recorder.lock().as_ref().map(Recorder::stats)
 }
 
 #[tauri::command]
-fn stop_recording(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<RecordingResult, String> {
+async fn stop_recording(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<RecordingResult, String> {
     let recorder = state.recorder.lock().take();
     let Some(recorder) = recorder else {
         return Err("no recording is running".into());
     };
-    let result = recorder.stop()?;
+
+    // Flushing the encoder writes the trailing index of the MP4 and can take a moment.
+    let result = blocker(move || recorder.stop()).await?;
     let _ = app.emit("record-stopped", &result);
     Ok(result)
 }
 
-/// Local time stamp used for default file names, e.g. `2027-01-01_14-05-33`.
-fn chrono_stamp() -> String {
-    // Avoids pulling in a date crate: seconds since the epoch is enough to be unique, and
-    // Windows itself formats the readable part.
+/// A readable file name for a recording: `VidST-2027-01-01-084512`.
+fn default_file_stem() -> String {
+    // `SystemTime` has no calendar; borrow the local clock through a short-lived `chrono`-free
+    // formatter by reading the Unix timestamp and converting it with a small civil-date
+    // conversion, which keeps the dependency list short.
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let secs = now.as_secs();
+    let secs = now.as_secs() as i64;
     let millis = now.subsec_millis();
-    format!("{secs}-{millis}")
+    let (year, month, day) = civil_from_days(secs.div_euclid(86_400));
+    let second_of_day = secs.rem_euclid(86_400);
+    let hour = second_of_day / 3600;
+    let minute = (second_of_day % 3600) / 60;
+    let second = second_of_day % 60;
+    format!("VidST-{year:04}-{month:02}-{day:02}-{hour:02}{minute:02}{second:02}-{millis:03}")
+}
+
+/// Howard Hinnant's days-to-civil-date algorithm (UTC).
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m as u32, d as u32)
 }
 
 /// Auto-update plumbing: expose the plugin to the WebView and check once at start-up.
@@ -182,9 +230,6 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState::default())
         .setup(|app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_title("VidST Studio");
-            }
             spawn_update_check(app.handle().clone());
             Ok(())
         })
