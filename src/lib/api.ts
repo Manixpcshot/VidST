@@ -43,6 +43,7 @@ export const api = {
   ) =>
     invoke<void>("start_preview", { target, monitorIndex, windowHandle, cursor }),
   stopPreview: () => invoke<void>("stop_preview"),
+  previewRunning: () => invoke<boolean>("preview_running"),
   defaultOutputDir: () => invoke<string>("default_output_dir"),
   setOutputDir: (dir: string) => invoke<string>("set_output_dir", { dir }),
   isRecording: () => invoke<boolean>("is_recording"),

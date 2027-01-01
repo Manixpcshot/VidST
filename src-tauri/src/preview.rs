@@ -33,6 +33,8 @@ use crate::format::CaptureTarget;
 const PREVIEW_FPS: u32 = 5;
 /// Widest preview frame sent to the WebView. The UI scales it down anyway.
 const MAX_PREVIEW_WIDTH: u32 = 640;
+/// The time between two preview frames.
+const PREVIEW_INTERVAL: Duration = Duration::from_millis(1000 / PREVIEW_FPS as u64);
 
 /// Everything the preview threads share.
 struct Shared {
@@ -58,6 +60,8 @@ pub struct Preview {
     control: Option<CaptureControl<PreviewHandler, String>>,
     shared: Arc<Shared>,
     emit: Option<JoinHandle<()>>,
+    /// Held so the encoding thread lives as long as the preview does.
+    worker: Arc<Worker>,
 }
 
 impl Preview {
@@ -70,6 +74,9 @@ impl Preview {
             failure: Mutex::new(None),
         });
 
+        // The worker that encodes and emits, separate from the capture callback.
+        let worker = Arc::new(Worker::spawn(app.clone(), shared.clone()));
+
         let item = resolve_item(&settings)?;
         let mut capture_settings = Settings::new(
             item,
@@ -80,11 +87,11 @@ impl Preview {
             },
             DrawBorderSettings::WithoutBorder,
             SecondaryWindowSettings::Default,
-            MinimumUpdateIntervalSettings::Custom(Duration::from_millis(1000 / PREVIEW_FPS as u64)),
+            MinimumUpdateIntervalSettings::Custom(PREVIEW_INTERVAL),
             DirtyRegionSettings::Default,
             ColorFormat::Bgra8,
             PreviewFlags {
-                app: app.clone(),
+                worker: worker.clone(),
                 shared: shared.clone(),
             },
         );
@@ -114,7 +121,14 @@ impl Preview {
             control: Some(control),
             shared,
             emit: Some(emit),
+            worker,
         })
+    }
+
+    /// Whether the session is still alive: the captured window may have closed or the display
+    /// layout may have changed, either of which ends it without the UI asking.
+    pub fn is_running(&self) -> bool {
+        self.shared.running.load(Ordering::Relaxed)
     }
 
     /// Stops the preview.
@@ -126,6 +140,8 @@ impl Preview {
         if let Some(thread) = self.emit.take() {
             let _ = thread.join();
         }
+        // Dropping the last Arc<Worker> joins the encoding thread (via its own Drop), which
+        // must happen after the capture has stopped, so no frame lands mid-shutdown.
     }
 }
 
@@ -192,18 +208,126 @@ impl TryInto<GraphicsCaptureItemType> for CaptureItem {
 }
 
 struct PreviewFlags {
-    app: tauri::AppHandle,
+    worker: Arc<Worker>,
     shared: Arc<Shared>,
 }
 
 struct PreviewHandler {
     flags: PreviewFlags,
     last_sent: Instant,
-    /// Built once and reused: constructing the WIC encoder per frame is measurable work.
-    encoder: Option<ImageEncoder>,
-    /// Scratch buffers reused per frame instead of allocated fresh.
+}
+
+/// The newest pixels, waiting to be scaled, encoded and sent.
+struct Pending {
+    width: u32,
+    height: u32,
     pixels: Vec<u8>,
-    scaled: Vec<u8>,
+}
+
+/// The thread that turns captured pixels into a frame the WebView can draw.
+///
+/// Encoding is genuinely slow — a WMI/WIC JPEG round trip plus a base64 pass — and it used to
+/// run inside the Windows Graphics Capture callback, which is a WinRT event handler that must
+/// return quickly. Blocking it stalled the capture session and made the preview stutter, so the
+/// callback now only copies pixels and hands them over.
+struct Worker {
+    pending: Arc<Mutex<Option<Pending>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Worker {
+    fn spawn(app: tauri::AppHandle, shared: Arc<Shared>) -> Self {
+        let pending: Arc<Mutex<Option<Pending>>> = Arc::new(Mutex::new(None));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let thread = thread::Builder::new()
+            .name("preview-encode".into())
+            .spawn({
+                let pending = pending.clone();
+                let stop = stop.clone();
+                move || {
+                    // Built once and reused: constructing the WIC encoder per frame is
+                    // measurable work, and so is allocating the scratch buffers.
+                    // The capture frame is BGRA8 (windows_capture hands over WGC's buffer
+                    // untouched) and this encoder maps Bgra8 straight to WIC's BGRA, so the
+                    // channels are already in the order the JPEG writer expects.
+                    let encoder = match ImageEncoder::new(
+                        ImageFormat::Jpeg,
+                        ImageEncoderPixelFormat::Bgra8,
+                    ) {
+                        Ok(encoder) => Some(encoder),
+                        Err(e) => {
+                            shared.fail(format!("preview encoder unavailable: {e}"));
+                            None
+                        }
+                    };
+                    let mut scaled: Vec<u8> = Vec::new();
+
+                    while !stop.load(Ordering::Relaxed) {
+                        // Wait for the next frame: the capture callback leaves one whenever the
+                        // screen changes, at whatever rate Windows chooses — and it has already
+                        // dropped the ones too close together, so everything handed over here is
+                        // already at the preview rate and is sent at once. Throttling a second
+                        // time would throw away the frame the callback just decided to send, and
+                        // the screen may not change again for far longer than a frame period.
+                        let frame = pending.lock().take();
+                        let Some(frame) = frame else {
+                            thread::sleep(Duration::from_millis(4));
+                            continue;
+                        };
+
+                        let Some(encoder) = encoder.as_ref() else {
+                            continue;
+                        };
+
+                        let (out_width, out_height) = downscale_into(
+                            &frame.pixels,
+                            frame.width,
+                            frame.height,
+                            MAX_PREVIEW_WIDTH,
+                            &mut scaled,
+                        );
+                        match encoder.encode(&scaled, out_width, out_height) {
+                            Ok(jpeg) => {
+                                let payload = PreviewFrame {
+                                    width: out_width,
+                                    height: out_height,
+                                    data: base64(&jpeg),
+                                    timestamp: unix_millis(),
+                                };
+                                let _ = app.emit("preview-frame", payload);
+                                shared.delivered.store(true, Ordering::Relaxed);
+                            }
+                            Err(e) => {
+                                eprintln!("[vidst] preview encode failed: {e}");
+                            }
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            pending,
+            stop,
+            thread,
+        }
+    }
+
+    /// Hands freshly copied pixels to the worker. Only the newest frame matters.
+    fn submit(&self, frame: Pending) {
+        *self.pending.lock() = Some(frame);
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl GraphicsCaptureApiHandler for PreviewHandler {
@@ -214,9 +338,6 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         Ok(Self {
             flags: ctx.flags,
             last_sent: Instant::now() - Duration::from_secs(1),
-            encoder: None,
-            pixels: Vec::new(),
-            scaled: Vec::new(),
         })
     }
 
@@ -228,9 +349,15 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         if !self.flags.shared.running.load(Ordering::Relaxed) {
             return Ok(());
         }
-        // Windows delivers frames whenever the screen changes, which can be ~120 Hz. The
-        // preview only needs a few per second, so most frames are dropped here.
-        if self.last_sent.elapsed() < Duration::from_millis(1000 / PREVIEW_FPS as u64) {
+        // Windows delivers frames whenever the screen changes, which can be ~120 Hz. Nothing
+        // the preview needs happens more often than a few times a second, so the rest is skipped
+        // here — before the expensive read — and the worker encodes at its own pace.
+        //
+        // The gate is deliberately a little shorter than the interval the capture session is
+        // configured with: comparing against the exact same interval drops a frame whenever the
+        // delivery is a fraction of a millisecond early, which is most of the time, and that
+        // halves the preview rate.
+        if self.last_sent.elapsed() < PREVIEW_INTERVAL * 3 / 4 {
             return Ok(());
         }
         self.last_sent = Instant::now();
@@ -244,8 +371,7 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         let mut buffer = match frame.buffer() {
             Ok(buffer) => buffer,
             Err(e) => {
-                let message = format!("preview could not read a frame: {e}");
-                self.flags.shared.fail(message);
+                eprintln!("[vidst] preview could not read a frame: {e}");
                 return Ok(());
             }
         };
@@ -253,52 +379,20 @@ impl GraphicsCaptureApiHandler for PreviewHandler {
         let row_pitch = buffer.row_pitch() as usize;
         let raw = buffer.as_raw_buffer();
         let row_bytes = width as usize * 4;
-        self.pixels.resize(row_bytes * height as usize, 0);
+        let mut pixels = vec![0u8; row_bytes * height as usize];
         for y in 0..height as usize {
             let start = y * row_pitch;
             let end = start + row_bytes;
             if end <= raw.len() {
-                self.pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&raw[start..end]);
+                pixels[y * row_bytes..(y + 1) * row_bytes].copy_from_slice(&raw[start..end]);
             }
         }
 
-        // Downscale before encoding so the WebView receives something small.
-        let (out_width, out_height) = downscale_into(
-            &self.pixels,
+        self.flags.worker.submit(Pending {
             width,
             height,
-            MAX_PREVIEW_WIDTH,
-            &mut self.scaled,
-        );
-
-        if self.encoder.is_none() {
-            match ImageEncoder::new(ImageFormat::Jpeg, ImageEncoderPixelFormat::Bgra8) {
-                Ok(encoder) => self.encoder = Some(encoder),
-                Err(e) => {
-                    self.flags.shared.fail(format!("preview encoder unavailable: {e}"));
-                    return Ok(());
-                }
-            }
-        }
-        let Some(encoder) = self.encoder.as_ref() else {
-            return Ok(());
-        };
-
-        match encoder.encode(&self.scaled, out_width, out_height) {
-            Ok(jpeg) => {
-                let payload = PreviewFrame {
-                    width: out_width,
-                    height: out_height,
-                    data: base64(&jpeg),
-                    timestamp: unix_millis(),
-                };
-                let _ = self.flags.app.emit("preview-frame", payload);
-                self.flags.shared.delivered.store(true, Ordering::Relaxed);
-            }
-            Err(e) => {
-                self.flags.shared.fail(format!("preview encode failed: {e}"));
-            }
-        }
+            pixels,
+        });
         Ok(())
     }
 

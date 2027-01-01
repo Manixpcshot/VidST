@@ -616,15 +616,13 @@ fn spawn_pipeline(
         shared.set_video_size(width, height);
 
         let frame_period = Duration::from_millis(1000 / fps as u64);
-        // One frame step in 100 ns ticks, rounded so the clock never drifts.
-        let ticks_per_frame = (10_000_000 / fps as u64).max(1);
+        // Frame timestamps come from the same wall clock the audio mixer follows, so the two
+        // tracks cannot drift apart: the audio side produces samples from the elapsed recording
+        // time, and each video frame is stamped with that same elapsed time. Counting fixed
+        // steps instead let a slow frame silently shift video against audio.
         let mut last_frame_at = Instant::now();
-        // Audio is dribbled out in blocks at their own real-time pace. The AAC encoder stamps
-        // audio by sample count, so handing it a backlog at once would land those samples far
-        // earlier than they belong and flip the mix out of sync with the picture.
-        let block_period = Duration::from_millis(10);
-        let mut next_audio_block = Instant::now();
-        let mut frame_ticks = 0u64;
+        let started = last_frame_at;
+        let mut last_ticks: i64 = -1;
         let mut last_frame: Option<FrameBuffer> = None;
         // Reused output buffer for the vertical flip, so each encoded frame does not allocate.
         let mut flip_scratch: Vec<u8> = Vec::new();
@@ -642,15 +640,11 @@ fn spawn_pipeline(
                 return;
             }
 
-            // ---- audio: send at most the block that is due, never get ahead of real time ----
-            if let (Some(rx), true) = (audio.as_ref(), Instant::now() >= next_audio_block) {
+            // ---- audio: the mixer already paces itself against the recording clock -------
+            if let Some(rx) = audio.as_ref() {
                 loop {
-                    if Instant::now() < next_audio_block {
-                        break;
-                    }
                     match rx.try_recv() {
                         Ok(samples) if !samples.is_empty() => {
-                            next_audio_block += block_period;
                             // Interleaved 16-bit little-endian, exactly what the encoder wants.
                             let mut bytes = Vec::with_capacity(samples.len() * 2);
                             let mut peak = 0.0f32;
@@ -677,12 +671,6 @@ fn spawn_pipeline(
                         Err(mpsc::TryRecvError::Disconnected) => break,
                     }
                 }
-                // If the sound has fallen more than a quarter second behind (a stalled
-                // machine), skip ahead instead of trying to catch up.
-                let now = Instant::now();
-                if now.duration_since(next_audio_block) > Duration::from_millis(250) {
-                    next_audio_block = now;
-                }
             }
 
             // ---- video: one frame every 1/fps, repeating the newest capture --------------
@@ -696,7 +684,6 @@ fn spawn_pipeline(
             let late = (elapsed.as_millis() / frame_period.as_millis().max(1)) as u64;
             if late > 1 {
                 shared.dropped.fetch_add(late - 1, Ordering::Relaxed);
-                frame_ticks += (late - 1) * ticks_per_frame;
             }
             last_frame_at = Instant::now();
 
@@ -714,7 +701,6 @@ fn spawn_pipeline(
             // E_INVALIDARG; drop and count it instead.
             if frame.width != width || frame.height != height {
                 shared.dropped.fetch_add(1, Ordering::Relaxed);
-                frame_ticks += ticks_per_frame;
                 continue;
             }
 
@@ -722,10 +708,15 @@ fn spawn_pipeline(
             // no explicit stride as bottom-up, so top-down rows arrive upside down.
             flip_vertical(&frame.pixels, width, height, &mut flip_scratch);
 
-            match encoder.send_frame_buffer(&flip_scratch, frame_ticks as i64) {
+            // 100 ns ticks since the first frame. Media Foundation drops a frame whose
+            // timestamp repeats or goes backwards, so this must always advance.
+            let ticks = (started.elapsed().as_nanos() / 100) as i64;
+            let ticks = ticks.max(last_ticks + 1);
+            last_ticks = ticks;
+
+            match encoder.send_frame_buffer(&flip_scratch, ticks) {
                 Ok(()) => {
                     shared.encoded.fetch_add(1, Ordering::Relaxed);
-                    frame_ticks += ticks_per_frame;
                 }
                 Err(e) => {
                     shared.fail(format!("the encoder rejected a frame: {e}"));

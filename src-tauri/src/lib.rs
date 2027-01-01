@@ -217,6 +217,17 @@ fn stop_preview(state: State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a preview session is alive. A session ends by itself when the captured window closes
+/// or the display layout changes, and the studio uses this to start a new one.
+#[tauri::command]
+fn preview_running(state: State<'_, AppState>) -> bool {
+    state
+        .preview
+        .lock()
+        .as_ref()
+        .is_some_and(|preview| preview.is_running())
+}
+
 #[tauri::command]
 fn default_output_dir(state: State<'_, AppState>) -> String {
     let dir = state.output_dir.lock().clone();
@@ -274,7 +285,6 @@ async fn start_recording(
 
     // Blocks from the mixer reach the encoder through this channel; the guard detaches it.
     let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(512);
-    let sink = state.audio.attach_sink(tx);
     let wants_audio = settings.system_audio || settings.microphone;
 
     // Building the encoder and the capture session takes a few hundred milliseconds; keep it
@@ -283,11 +293,14 @@ async fn start_recording(
         .await;
     let recorder = match recorder {
         Ok(recorder) => recorder,
-        Err(e) => {
-            drop(sink);
-            return Err(e);
-        }
+        Err(e) => return Err(e),
     };
+
+    // The mixer's clock starts here, not before the encoder was built: the audio track's zero
+    // has to be the same moment as the video's, or the sound runs ahead of the picture by
+    // however long the encoder took to open.
+    let sink = state.audio.attach_sink(tx);
+
     let stats = recorder.stats();
     *slot.lock() = Some(recorder);
     // The sink outlives this command; hold it in the state so dropping the recording detaches
@@ -319,10 +332,12 @@ async fn stop_recording(
         return Err("no recording is running".into());
     };
 
+    // Detach the mixer first: its clock stops with the video's, so the audio track ends where
+    // the picture does instead of carrying on while the encoder is being flushed.
+    *state.audio_sink.lock() = None;
+
     // Flushing the encoder writes the trailing index of the MP4 and can take a moment.
     let result = blocker(move || recorder.stop()).await;
-    // Detach the mixer once the encoder is done with the audio, success or not.
-    *state.audio_sink.lock() = None;
     let result = result?;
     let _ = app.emit("record-stopped", &result);
     Ok(result)
@@ -405,6 +420,7 @@ pub fn run() {
             set_channel_device,
             start_preview,
             stop_preview,
+            preview_running,
             list_monitors,
             list_windows,
             list_audio_devices,

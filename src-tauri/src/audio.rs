@@ -1,13 +1,17 @@
-//! WASAPI capture of the desktop output (loopback) and the microphone.
+//! WASAPI capture of the desktop output (loopback) and the microphone, plus the mixer.
 //!
-//! Like OBS, the mixer runs for as long as the app does: every channel is opened, its level is
-//! metered continuously, and blocks are only handed to the encoder while a recording is
-//! running. That is what lets the UI show a live mixer (fader position, moving meter, mute)
-//! before the user ever presses record.
+//! The split between *capturing* and *mixing* is the thing that makes this glitch-free, and it
+//! is how OBS and Tinycorder do it:
 //!
-//! Every enabled source opens in shared mode with automatic format conversion to 48 kHz
-//! stereo 32-bit float, and the blocks are mixed down to interleaved stereo 16-bit PCM — the
-//! format the Media Foundation AAC encoder takes.
+//! * A **capture thread** (one per channel) only reads packets from its endpoint and appends
+//!   the samples to a buffer. It never decides when a block ends. A loopback endpoint sends
+//!   nothing at all while the desktop is quiet, and a microphone sends a 10 ms packet that does
+//!   not line up with the video clock — neither of which can be allowed to decide the timing of
+//!   the audio track.
+//! * A **mixer thread** follows the recording clock: every 10 ms it works out how many frames
+//!   *should* have been produced by now and mixes exactly that many, padding with silence where
+//!   an input had not delivered. The audio track therefore always has the length the video has,
+//!   no matter how irregular the endpoints are.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -25,22 +29,30 @@ use crate::format::{AudioDeviceInfo, MixerChannel, MixerChannelState};
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Channels in the mixed output.
 pub const CHANNELS: u16 = 2;
-/// Frames in one mixing block (10 ms), which is also the granularity the encoder receives.
-const BLOCK_FRAMES: usize = SAMPLE_RATE as usize / 100;
-/// Samples per mixing block (frames × channels).
-const BLOCK_SAMPLES: usize = BLOCK_FRAMES * CHANNELS as usize;
-/// Wall-clock duration of one mixing block.
-const BLOCK_DURATION: Duration = Duration::from_millis(10);
-/// How long a source may deliver nothing before silence is manufactured for it. A loopback
-/// endpoint sends nothing at all while the desktop is quiet, which would otherwise stall the
-/// mix and (because the encoder stamps audio by sample count) pull the sound out of step.
-const SILENCE_AFTER: Duration = Duration::from_millis(40);
-/// Meter fall rate, mirroring OBS's default peak meter (about 20 dB in 1.7 s).
+/// A cushion of this many samples (10 ms) is kept in front of the mixer so a packet that
+/// arrives a little late still lands in the right block. Without it every packet boundary that
+/// fell short became a gap of silence — a click in the file.
+const CUSHION: usize = SAMPLE_RATE as usize / 100 * CHANNELS as usize;
+/// How far an input may run ahead of the clock before the excess is dropped: more than this is
+/// delay nobody needs, left by a stall or by a device a little faster than the PC.
+const MAX_LATENCY: usize = SAMPLE_RATE as usize / 10 * CHANNELS as usize;
+/// Bound on what a single input may buffer, so a stalled mixer cannot grow memory.
+const MAX_BUFFERED: usize = SAMPLE_RATE as usize * CHANNELS as usize * 2;
+/// Blocks longer than this (a stalled mixer) place the audio at the end of the block, in its
+/// own time, instead of at the start where it would be seconds early.
+const MAX_IN_TIME: usize = SAMPLE_RATE as usize * CHANNELS as usize / 2;
+/// A gap in the capture stream at least this long means the endpoint had nothing to give: the
+/// meter drops to zero instead of holding the last packet's level.
+const SILENT_AFTER: Duration = Duration::from_millis(50);
+/// Meter fall rate, matching OBS's default peak meter (about 20 dB in 1.7 s).
 const DECAY_DB_PER_SECOND: f32 = 11.76;
 /// How long the peak marker stays before it starts falling too.
 const HOLD: Duration = Duration::from_millis(1200);
-/// The quietest level we report, used as "silence".
+/// The quietest level reported, used as "silence".
 const FLOOR_DB: f32 = -96.0;
+/// Limiter: how long the reduction is held, and how fast it is given back.
+const LIMITER_HOLD: f32 = 0.05;
+const LIMITER_RELEASE: f32 = 0.2;
 
 /// Which endpoint a channel reads from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,16 +167,33 @@ impl Level {
     }
 }
 
-/// State shared between the audio thread and the commands that read or change the mixer.
+/// What a capture thread hands to the mixer.
+struct InputShared {
+    /// Captured samples waiting to be mixed, interleaved stereo.
+    buffer: Mutex<VecDeque<f32>>,
+    /// Set while the capture thread reads this input.
+    active: AtomicBool,
+}
+
+impl InputShared {
+    fn new() -> Self {
+        Self {
+            buffer: Mutex::new(VecDeque::new()),
+            active: AtomicBool::new(false),
+        }
+    }
+}
+
+/// State shared between the capture threads, the mixer and the commands.
 struct EngineShared {
     stop: AtomicBool,
-    /// True while an encoder is listening, so blocks are only mixed when they are wanted.
-    recording: AtomicBool,
     desktop: Mutex<ChannelSettings>,
     microphone: Mutex<ChannelSettings>,
     desktop_level: Level,
     microphone_level: Level,
-    /// Bumped when a device id changes so the thread reopens that endpoint.
+    desktop_input: Arc<InputShared>,
+    microphone_input: Arc<InputShared>,
+    /// Bumped when a device id changes so its capture thread reopens the endpoint.
     desktop_generation: AtomicU64,
     microphone_generation: AtomicU64,
     /// Name of the endpoint actually in use, per channel.
@@ -172,6 +201,8 @@ struct EngineShared {
     microphone_device: Mutex<Option<String>>,
     /// Where mixed blocks go while recording.
     sink: Mutex<Option<SyncSender<Vec<i16>>>>,
+    /// When the current recording started, so the mixer can follow its clock.
+    recording_started: Mutex<Option<Instant>>,
 }
 
 impl EngineShared {
@@ -189,10 +220,24 @@ impl EngineShared {
         }
     }
 
+    fn input(&self, kind: SourceKind) -> &Arc<InputShared> {
+        match kind {
+            SourceKind::Desktop => &self.desktop_input,
+            SourceKind::Microphone => &self.microphone_input,
+        }
+    }
+
     fn device_name(&self, kind: SourceKind) -> Option<String> {
         match kind {
             SourceKind::Desktop => self.desktop_device.lock().clone(),
             SourceKind::Microphone => self.microphone_device.lock().clone(),
+        }
+    }
+
+    fn set_device_name(&self, kind: SourceKind, name: Option<String>) {
+        match kind {
+            SourceKind::Desktop => *self.desktop_device.lock() = name,
+            SourceKind::Microphone => *self.microphone_device.lock() = name,
         }
     }
 
@@ -204,37 +249,56 @@ impl EngineShared {
     }
 }
 
-/// The always-on audio mixer. Dropping it stops the capture thread.
+/// The always-on audio engine: two capture threads and the mixer.
 pub struct AudioEngine {
     shared: Arc<EngineShared>,
-    handle: Option<JoinHandle<()>>,
+    captures: Vec<JoinHandle<()>>,
+    mixer: Option<JoinHandle<()>>,
 }
 
 impl AudioEngine {
-    /// Starts the mixer with the given channel settings.
+    /// Starts the engine with the given channel settings.
     pub fn start(desktop: ChannelSettings, microphone: ChannelSettings) -> Self {
         let shared = Arc::new(EngineShared {
             stop: AtomicBool::new(false),
-            recording: AtomicBool::new(false),
             desktop: Mutex::new(desktop),
             microphone: Mutex::new(microphone),
             desktop_level: Level::new(),
             microphone_level: Level::new(),
+            desktop_input: Arc::new(InputShared::new()),
+            microphone_input: Arc::new(InputShared::new()),
             desktop_generation: AtomicU64::new(0),
             microphone_generation: AtomicU64::new(0),
             desktop_device: Mutex::new(None),
             microphone_device: Mutex::new(None),
             sink: Mutex::new(None),
+            recording_started: Mutex::new(None),
         });
 
-        let handle = thread::spawn({
+        // One capture thread per channel: a stalled or slow endpoint can only affect itself.
+        let mut captures = Vec::new();
+        for kind in [SourceKind::Desktop, SourceKind::Microphone] {
             let shared = shared.clone();
-            move || run(shared)
-        });
+            captures.push(
+                thread::Builder::new()
+                    .name(format!("audio-capture-{}", kind.label()))
+                    .spawn(move || capture_loop(shared, kind))
+                    .expect("spawn audio capture thread"),
+            );
+        }
+
+        let mixer = thread::Builder::new()
+            .name("audio-mixer".into())
+            .spawn({
+                let shared = shared.clone();
+                move || mix_loop(shared)
+            })
+            .ok();
 
         Self {
             shared,
-            handle: Some(handle),
+            captures,
+            mixer,
         }
     }
 
@@ -245,7 +309,7 @@ impl AudioEngine {
 
     /// Applies `change` to a channel's settings, leaving the other fields untouched.
     ///
-    /// A changed device takes effect immediately: the capture thread notices the bumped
+    /// A changed device takes effect immediately: its capture thread notices the bumped
     /// generation and reopens the endpoint.
     pub fn update(&self, kind: SourceKind, change: impl FnOnce(&mut ChannelSettings)) {
         let (slot, generation) = match kind {
@@ -259,10 +323,8 @@ impl AudioEngine {
             generation.fetch_add(1, Ordering::Relaxed);
             drop(slot);
             self.shared.level(kind).clear();
-            *match kind {
-                SourceKind::Desktop => self.shared.desktop_device.lock(),
-                SourceKind::Microphone => self.shared.microphone_device.lock(),
-            } = None;
+            self.shared.set_device_name(kind, None);
+            self.shared.input(kind).buffer.lock().clear();
         }
     }
 
@@ -287,10 +349,14 @@ impl AudioEngine {
         self.update(kind, |settings| settings.device_id = device_id);
     }
 
-    /// Starts handing mixed blocks to `sink`. The returned guard removes the sink when dropped.
+    /// Starts handing mixed blocks to `sink`. The recording clock starts now, so the mixer
+    /// produces audio in step with the video the encoder is about to receive.
     pub fn attach_sink(&self, sink: SyncSender<Vec<i16>>) -> AudioSink {
+        {
+            let mut start = self.shared.recording_started.lock();
+            *start = Some(Instant::now());
+        }
         *self.shared.sink.lock() = Some(sink);
-        self.shared.recording.store(true, Ordering::Relaxed);
         AudioSink {
             shared: self.shared.clone(),
         }
@@ -311,7 +377,7 @@ impl AudioEngine {
                     muted: settings.muted,
                     peak_db,
                     hold_db,
-                    active: settings.enabled && device.is_some(),
+                    active: settings.enabled && self.shared.input(kind).active.load(Ordering::Relaxed),
                     device,
                     input_peak_db: peak_db,
                 }
@@ -319,10 +385,17 @@ impl AudioEngine {
             .collect()
     }
 
-    /// Stops the capture thread.
+    /// Stops the capture threads and the mixer.
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
+        // Wake a capture thread that is parked on its event wait.
+        for kind in [SourceKind::Desktop, SourceKind::Microphone] {
+            self.shared.input(kind).active.store(false, Ordering::Relaxed);
+        }
+        for handle in self.captures.drain(..) {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.mixer.take() {
             let _ = handle.join();
         }
     }
@@ -341,8 +414,8 @@ pub struct AudioSink {
 
 impl Drop for AudioSink {
     fn drop(&mut self) {
-        self.shared.recording.store(false, Ordering::Relaxed);
         *self.shared.sink.lock() = None;
+        *self.shared.recording_started.lock() = None;
     }
 }
 
@@ -388,245 +461,158 @@ fn list_devices(direction: Direction) -> Vec<AudioDeviceInfo> {
     .unwrap_or_default()
 }
 
-/// The capture thread: opens whatever is enabled and mixes it.
-fn run(shared: Arc<EngineShared>) {
+// ---------------------------------------------------------------------------------------
+// Capture: one thread per channel, only ever reading packets
+// ---------------------------------------------------------------------------------------
+
+fn capture_loop(shared: Arc<EngineShared>, kind: SourceKind) {
     let _ = wasapi::initialize_mta();
 
-    let mut desktop: Option<Speaker> = None;
-    let mut microphone: Option<Speaker> = None;
-    let mut desktop_generation = u64::MAX;
-    let mut microphone_generation = u64::MAX;
-
-    let mut last_tick = Instant::now();
+    let mut opened: Option<Speaker> = None;
+    let mut seen_generation = u64::MAX;
+    let mut retry_at = Instant::now();
 
     while !shared.stop.load(Ordering::Relaxed) {
-        // ---- open, reopen or close each channel to match its settings ---------------------
-        for kind in [SourceKind::Desktop, SourceKind::Microphone] {
-            let settings = shared.settings(kind);
-            let generation = shared.generation(kind);
-            let slot = match kind {
-                SourceKind::Desktop => &mut desktop,
-                SourceKind::Microphone => &mut microphone,
-            };
-            let seen = match kind {
-                SourceKind::Desktop => &mut desktop_generation,
-                SourceKind::Microphone => &mut microphone_generation,
-            };
+        let settings = shared.settings(kind);
+        let generation = shared.generation(kind);
+        let input = shared.input(kind);
 
-            if !settings.enabled {
-                if slot.take().is_some() {
+        if !settings.enabled {
+            if opened.take().is_some() {
+                shared.level(kind).clear();
+                shared.set_device_name(kind, None);
+                input.active.store(false, Ordering::Relaxed);
+                input.buffer.lock().clear();
+                seen_generation = u64::MAX;
+            }
+            thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+
+        // (Re)open on first use, when the device changed, or after a failed attempt.
+        if opened.is_none() && (seen_generation != generation || Instant::now() >= retry_at) {
+            seen_generation = generation;
+            match Speaker::open(kind, &settings.device_id) {
+                Ok((speaker, name)) => {
+                    shared.set_device_name(kind, Some(name));
+                    input.active.store(true, Ordering::Relaxed);
+                    opened = Some(speaker);
+                }
+                Err(e) => {
+                    eprintln!("[vidst] {} unavailable: {e}", kind.label());
+                    shared.set_device_name(kind, None);
                     shared.level(kind).clear();
-                    *seen = u64::MAX;
-                    match kind {
-                        SourceKind::Desktop => *shared.desktop_device.lock() = None,
-                        SourceKind::Microphone => *shared.microphone_device.lock() = None,
-                    }
-                }
-                continue;
-            }
-
-            if *seen != generation || slot.is_none() {
-                *slot = None;
-                *seen = generation;
-                match Speaker::open(kind, &settings.device_id) {
-                    Ok((speaker, name)) => {
-                        match kind {
-                            SourceKind::Desktop => *shared.desktop_device.lock() = Some(name),
-                            SourceKind::Microphone => *shared.microphone_device.lock() = Some(name),
-                        }
-                        *slot = Some(speaker);
-                    }
-                    Err(e) => {
-                        eprintln!("[vidst] {} unavailable: {e}", kind.label());
-                        match kind {
-                            SourceKind::Desktop => *shared.desktop_device.lock() = None,
-                            SourceKind::Microphone => *shared.microphone_device.lock() = None,
-                        }
-                        shared.level(kind).clear();
-                        // Do not spin on a device that refuses to open.
-                        thread::sleep(Duration::from_secs(1));
-                    }
-                }
-            }
-        }
-
-        // ---- read what the endpoints have ready -------------------------------------------
-        if let Some(speaker) = desktop.as_mut() {
-            speaker.drain();
-        }
-        if let Some(speaker) = microphone.as_mut() {
-            speaker.drain();
-        }
-
-        let ready = desktop
-            .as_ref()
-            .map(Speaker::ready_blocks)
-            .unwrap_or(0)
-            .max(microphone.as_ref().map(Speaker::ready_blocks).unwrap_or(0))
-            .min(8);
-
-        if ready == 0 {
-            // Nothing to mix: wait for the next block rather than spinning. A microphone
-            // signals an event every period; the loopback has to be polled.
-            let mut waited = false;
-            for speaker in [desktop.as_ref(), microphone.as_ref()].into_iter().flatten() {
-                if let Some(event) = speaker.event.as_ref() {
-                    let _ = event.wait_for_event(10);
-                    waited = true;
-                }
-            }
-            if !waited {
-                thread::sleep(BLOCK_DURATION);
-            }
-
-            // A quiet desktop produces nothing on loopback; fill in silence after a short
-            // while so audio keeps pace with video.
-            for speaker in [desktop.as_mut(), microphone.as_mut()].into_iter().flatten() {
-                if speaker.quiet_for() >= SILENCE_AFTER {
-                    speaker.push_silence();
+                    input.active.store(false, Ordering::Relaxed);
+                    // Do not spin on a device that refuses to open.
+                    retry_at = Instant::now() + Duration::from_secs(1);
+                    thread::sleep(Duration::from_millis(100));
                     continue;
                 }
             }
         }
 
-        // ---- mix --------------------------------------------------------------------------
-        let blocks = if ready > 0 { ready } else { 1 };
-        for _ in 0..blocks {
-            let desktop_block = desktop.as_mut().map(Speaker::take_block);
-            let microphone_block = microphone.as_mut().map(Speaker::take_block);
+        let Some(speaker) = opened.as_mut() else {
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        };
 
-            let desktop_settings = shared.settings(SourceKind::Desktop);
-            let microphone_settings = shared.settings(SourceKind::Microphone);
-
-            if let Some(block) = desktop_block.as_ref() {
-                if desktop_settings.enabled {
-                    shared
-                        .desktop_level
-                        .record(peak_db(block, desktop_settings.volume, desktop_settings.muted));
-                }
-            }
-            if let Some(block) = microphone_block.as_ref() {
-                if microphone_settings.enabled {
-                    shared.microphone_level.record(peak_db(
-                        block,
-                        microphone_settings.volume,
-                        microphone_settings.muted,
-                    ));
-                }
-            }
-
-            if !shared.recording.load(Ordering::Relaxed) {
-                continue;
-            }
-            let Some(sink) = shared.sink.lock().clone() else {
-                continue;
-            };
-
-            let mixed = mix_block(
-                desktop_block.as_deref(),
-                desktop_settings.enabled,
-                desktop_settings.volume,
-                desktop_settings.muted,
-                microphone_block.as_deref(),
-                microphone_settings.enabled,
-                microphone_settings.volume,
-                microphone_settings.muted,
-            );
-
-            // The channel is bounded: when the encoder is behind this waits instead of
-            // dropping audio, which would pull the sound ahead of the video. It gives up as
-            // soon as the recording stops, so shutdown never hangs.
-            let mut pending = mixed;
-            loop {
-                match sink.try_send(pending) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(returned)) => {
-                        if shared.stop.load(Ordering::Relaxed)
-                            || !shared.recording.load(Ordering::Relaxed)
-                        {
-                            break;
-                        }
-                        pending = returned;
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(TrySendError::Disconnected(_)) => break,
-                }
-            }
-        }
-
-        last_tick = Instant::now();
-        let _ = last_tick;
+        read_packets(speaker, &shared, kind, input);
     }
 }
 
-/// Peak of a block in dBFS, after the fader has been applied (silence when muted).
-fn peak_db(block: &[f32], volume: f32, muted: bool) -> f32 {
-    if muted || volume <= 0.0 {
-        return FLOOR_DB;
-    }
-    let mut peak = 0.0f32;
-    for sample in block {
-        let level = (sample * volume).abs();
-        if level > peak {
-            peak = level;
+/// Reads every packet the endpoint has ready and appends it to the channel's buffer.
+fn read_packets(speaker: &mut Speaker, shared: &EngineShared, kind: SourceKind, input: &InputShared) {
+    let mut fresh: Vec<f32> = Vec::new();
+
+    // Every packet waiting, not one per wake-up: otherwise a delay is never caught up.
+    loop {
+        let before = speaker.raw.len();
+        match speaker.capture.read_from_device_to_deque(&mut speaker.raw) {
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        if speaker.raw.len() == before {
+            break;
+        }
+        let usable = speaker.raw.len() / 4 * 4;
+        if usable == 0 {
+            continue;
+        }
+        let bytes: Vec<u8> = speaker.raw.drain(..usable).collect();
+        for chunk in bytes.chunks_exact(4) {
+            let sample = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            // A NaN or infinite sample would poison the mix, so clean it out here.
+            fresh.push(if sample.is_finite() { sample } else { 0.0 });
         }
     }
-    if peak <= 0.0 {
-        FLOOR_DB
+
+    if fresh.is_empty() {
+        // A loopback delivers nothing at all while the desktop is quiet, so this is silence —
+        // not a dropped packet — and the meter has to fall to zero. The mix buffer is left
+        // alone: clearing it here would throw away the cushion the mixer relies on and cut the
+        // first packets of the next sound off their start.
+        if speaker.last_data.elapsed() >= SILENT_AFTER {
+            shared.level(kind).clear();
+        }
     } else {
-        (20.0 * peak.log10()).max(FLOOR_DB)
-    }
-}
-
-/// Mixes the enabled channels into one interleaved 16-bit block.
-fn mix_block(
-    desktop: Option<&[f32]>,
-    desktop_enabled: bool,
-    desktop_volume: f32,
-    desktop_muted: bool,
-    microphone: Option<&[f32]>,
-    microphone_enabled: bool,
-    microphone_volume: f32,
-    microphone_muted: bool,
-) -> Vec<i16> {
-    let mut mix = vec![0.0f32; BLOCK_SAMPLES];
-
-    for (block, enabled, volume, muted) in [
-        (desktop, desktop_enabled, desktop_volume, desktop_muted),
-        (microphone, microphone_enabled, microphone_volume, microphone_muted),
-    ] {
-        let Some(block) = block else { continue };
-        if !enabled {
-            continue;
+        // The meter follows the raw input, before the fader, like OBS shows it.
+        let mut peak = 0.0f32;
+        for sample in &fresh {
+            let level = sample.abs();
+            if level > peak {
+                peak = level;
+            }
         }
-        // A muted channel still consumes its block, it just contributes nothing: the audio
+        let db = if peak <= 0.0 {
+            FLOOR_DB
+        } else {
+            (20.0 * peak.log10()).max(FLOOR_DB)
+        };
+        shared.level(kind).record(db);
+
+        let settings = shared.settings(kind);
+        if !settings.muted {
+            let gain = settings.volume;
+            let mut buffer = input.buffer.lock();
+            buffer.extend(fresh.iter().map(|s| s * gain));
+            // Bound latency: a device far ahead of the clock must not build a backlog.
+            let excess = buffer.len().saturating_sub(MAX_BUFFERED);
+            if excess > 0 {
+                buffer.drain(..excess);
+            }
+        }
+        // A muted channel still consumes its packets, it just contributes nothing: the audio
         // track has to keep its length so the encoder's sample clock stays with the video.
-        if muted {
-            continue;
-        }
-        for (slot, sample) in mix.iter_mut().zip(block.iter()) {
-            *slot += *sample * volume;
-        }
+        speaker.last_data = Instant::now();
     }
 
-    // Two loud sources can add up past full scale; clip instead of letting it wrap around.
-    mix.iter()
-        .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
-        .collect()
+    // Wait for the next packet. A microphone signals an event every period; a loopback has to
+    // be polled. Looking every 10 ms (5 ms is half-detection against 10 ms packets) keeps the
+    // first packets of a new sound from waiting too long.
+    match speaker.event.as_ref() {
+        Some(event) => {
+            let _ = event.wait_for_event(10);
+        }
+        None => {
+            let period = if speaker.last_data.elapsed() >= SILENT_AFTER {
+                Duration::from_millis(10)
+            } else {
+                Duration::from_millis(5)
+            };
+            thread::sleep(period);
+        }
+    }
 }
 
-/// One open WASAPI capture stream plus the samples it has read but not yet handed over.
+/// One open WASAPI capture stream.
 struct Speaker {
-    kind: SourceKind,
     client: AudioClient,
     capture: wasapi::AudioCaptureClient,
     /// Only event-driven streams get a handle; `SetEventHandle` is not meant for the polling
     /// loopback stream and can fail there.
     event: Option<wasapi::Handle>,
-    /// Raw bytes read from the device, waiting to be turned into floats.
+    /// Bytes read from the device but not yet turned into samples.
     raw: VecDeque<u8>,
-    /// Float samples waiting to be mixed, in interleaved stereo.
-    pending: VecDeque<f32>,
     /// When this source last delivered real data.
     last_data: Instant,
 }
@@ -658,8 +644,9 @@ impl Speaker {
             None,
         );
 
-        // Loopback only delivers data while something is playing, so poll it; a microphone
-        // signals an event every period.
+        // A microphone always sends packets (silence too), every 10 ms: woken when each one is
+        // ready instead of looking every few ms. Desktop sound is still polled: its loopback
+        // sends nothing while nothing plays.
         let mode = match kind {
             SourceKind::Desktop => StreamMode::PollingShared {
                 autoconvert: true,
@@ -675,81 +662,317 @@ impl Speaker {
             .initialize_client(&format, Direction::Capture, mode, None)
             .map_err(|e| e.to_string())?;
 
-        let event = match kind {
-            SourceKind::Microphone => Some(client.set_get_eventhandle().map_err(|e| e.to_string())?),
-            SourceKind::Desktop => None,
+        let event = match mode {
+            StreamMode::EventsShared { .. } => {
+                Some(client.set_get_eventhandle().map_err(|e| e.to_string())?)
+            }
+            _ => None,
         };
         let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
         client.start_stream().map_err(|e| e.to_string())?;
 
         Ok((
             Self {
-                kind,
                 client,
                 capture,
                 event,
                 raw: VecDeque::new(),
-                pending: VecDeque::new(),
                 last_data: Instant::now(),
             },
             name,
         ))
-    }
-
-    /// Reads everything the device has ready and appends it to the pending queue.
-    fn drain(&mut self) {
-        loop {
-            let before = self.raw.len();
-            if self.capture.read_from_device_to_deque(&mut self.raw).is_err() {
-                break;
-            }
-            if self.raw.len() == before {
-                break;
-            }
-        }
-
-        let usable = self.raw.len() / 4 * 4;
-        if usable > 0 {
-            let bytes: Vec<u8> = self.raw.drain(..usable).collect();
-            for chunk in bytes.chunks_exact(4) {
-                self.pending.push_back(f32::from_le_bytes([
-                    chunk[0], chunk[1], chunk[2], chunk[3],
-                ]));
-            }
-            self.last_data = Instant::now();
-        }
-    }
-
-    /// Whole 10 ms blocks ready to hand over.
-    fn ready_blocks(&self) -> usize {
-        self.pending.len() / BLOCK_SAMPLES
-    }
-
-    /// How long this source has been without data.
-    fn quiet_for(&self) -> Duration {
-        self.last_data.elapsed()
-    }
-
-    /// Adds one block of silence, for a source that is not producing anything.
-    fn push_silence(&mut self) {
-        for _ in 0..BLOCK_SAMPLES {
-            self.pending.push_back(0.0);
-        }
-        self.last_data = Instant::now();
-    }
-
-    /// Pops one block, padded with silence when the endpoint is behind.
-    fn take_block(&mut self) -> Vec<f32> {
-        let take = BLOCK_SAMPLES.min(self.pending.len());
-        let mut block: Vec<f32> = self.pending.drain(..take).collect();
-        block.resize(BLOCK_SAMPLES, 0.0);
-        block
     }
 }
 
 impl Drop for Speaker {
     fn drop(&mut self) {
         let _ = self.client.stop_stream();
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Mixer: driven by the recording clock, pads whatever is missing
+// ---------------------------------------------------------------------------------------
+
+/// Where an input stands relative to the mixer, and how to correct a clock that drifts.
+#[derive(Clone)]
+struct Backlog {
+    /// The least this input had left after a block, over the last second.
+    least: usize,
+    /// How many samples have been mixed since that window started.
+    mixed: usize,
+    /// Whether the input has sound waiting to go on with. One that ran dry waits for a block
+    /// and a cushion before it is mixed again, so a packet that arrives a little late does not
+    /// end up as a gap of silence in the middle of a block.
+    primed: bool,
+    /// What the input had left after the last block, to tell when nothing more came.
+    left: usize,
+    /// For how many samples nothing more has come.
+    waited: usize,
+    /// Frames taken fewer (or more) than a block has, stretched (or squeezed) to fill it, for a
+    /// device whose clock is a little slower or faster than the PC's.
+    stretch: isize,
+}
+
+impl Backlog {
+    /// For an input whose buffer was just emptied, as when the mixer starts.
+    fn dry() -> Self {
+        Self {
+            primed: false,
+            ..Self::default()
+        }
+    }
+}
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self {
+            least: usize::MAX,
+            mixed: 0,
+            primed: true,
+            left: 0,
+            waited: 0,
+            stretch: 0,
+        }
+    }
+}
+
+/// Limits interleaved stereo to full scale with a shared gain, so loud overlaps do not clip
+/// flat (a hard clip is audible as distortion, and it was what the mix used to do).
+struct Limiter {
+    gain: f32,
+    hold: u32,
+    release: f32,
+}
+
+impl Limiter {
+    fn new() -> Self {
+        Self {
+            gain: 1.0,
+            hold: 0,
+            release: 1.0 - (-1.0 / (LIMITER_RELEASE * SAMPLE_RATE as f32)).exp(),
+        }
+    }
+
+    fn process(&mut self, mix: &mut [f32]) -> bool {
+        let mut over = false;
+        for frame in mix.chunks_mut(CHANNELS as usize) {
+            let peak = frame.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+            let fit = if peak > 1.0 { 1.0 / peak } else { 1.0 };
+            over |= peak > 1.0;
+            if fit <= self.gain {
+                if fit < 1.0 {
+                    self.hold = (LIMITER_HOLD * SAMPLE_RATE as f32) as u32;
+                }
+                self.gain = fit;
+            } else if self.hold > 0 {
+                self.hold -= 1;
+            } else {
+                self.gain += (fit - self.gain) * self.release;
+            }
+            if self.gain < 1.0 {
+                frame.iter_mut().for_each(|s| *s *= self.gain);
+            }
+        }
+        over
+    }
+}
+
+/// The mixer thread. It waits for a recording to start, then produces exactly the number of
+/// samples the elapsed recording time calls for.
+fn mix_loop(shared: Arc<EngineShared>) {
+    let mut produced: u64 = 0;
+    let mut mix: Vec<f32> = Vec::new();
+    let mut backlogs = [Backlog::dry(), Backlog::dry()];
+    let mut limiter = Limiter::new();
+    let mut attached = false;
+
+    while !shared.stop.load(Ordering::Relaxed) {
+        let recording = shared.sink.lock().is_some();
+        if !recording {
+            // Nothing wants audio: idle cheaply and forget where the clock was.
+            attached = false;
+            produced = 0;
+            backlogs = [Backlog::dry(), Backlog::dry()];
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        // The clock is read for the first time here, not when the sink was attached: a recording
+        // can start and be abandoned in the few milliseconds before this thread wakes, and the
+        // elapsed time of that attempt must not be mixed into the next one.
+        if !attached {
+            if shared.recording_started.lock().is_none() {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+            attached = true;
+            produced = 0;
+            backlogs = [Backlog::dry(), Backlog::dry()];
+            // Drop what was buffered before the recording began: it is not part of it.
+            for kind in [SourceKind::Desktop, SourceKind::Microphone] {
+                shared.input(kind).buffer.lock().clear();
+            }
+        }
+
+        // One mixing tick: three times finer than the 30 ms OBS mixes at, so a late packet
+        // still lands inside the tick it belongs to.
+        thread::sleep(Duration::from_millis(10));
+
+        // The same clock the video frames are stamped with.
+        let Some(start) = *shared.recording_started.lock() else {
+            continue;
+        };
+
+        // How many samples the recording's clock calls for by now, and how many are still due.
+        let due = (start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
+        let frames_due = due.saturating_sub(produced);
+        if frames_due == 0 {
+            continue;
+        }
+        produced = due;
+        // A stall longer than a second is history, not audio: catch up by at most that much.
+        // Only an actual catch-up is cut — never the first block, which bounds how far the
+        // audio may run ahead of the picture — so a recording of a fraction of a second keeps
+        // its whole audio track instead of losing the tail with the video.
+        let frames_due = if produced > 0 {
+            frames_due.min(SAMPLE_RATE as u64)
+        } else {
+            frames_due
+        };
+        let samples = frames_due as usize * CHANNELS as usize;
+
+        mix_block(&shared, samples, &mut mix, &mut backlogs);
+        limiter.process(&mut mix);
+
+        let Some(sink) = shared.sink.lock().clone() else {
+            continue;
+        };
+        let block: Vec<i16> = mix
+            .iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+            .collect();
+
+        // The channel is bounded: when the encoder is behind this waits instead of dropping
+        // audio. It gives up as soon as the recording stops, so shutdown never hangs.
+        let mut pending = block;
+        loop {
+            match sink.try_send(pending) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    if shared.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    pending = returned;
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
+    }
+}
+
+/// Mixes exactly `samples` (a multiple of the channel count) out of the two inputs.
+///
+/// Anything an input cannot supply is silence — never a gap in the timeline, because the
+/// encoder stamps audio by sample count: the number of samples sent *is* the audio's clock.
+fn mix_block(shared: &EngineShared, samples: usize, out: &mut Vec<f32>, backlogs: &mut [Backlog; 2]) {
+    out.clear();
+    out.resize(samples, 0.0);
+
+    for (index, kind) in [SourceKind::Desktop, SourceKind::Microphone].into_iter().enumerate() {
+        let input = shared.input(kind);
+        let backlog = &mut backlogs[index];
+        let mut buf = input.buffer.lock();
+
+        // Bound latency at once if a device delivers far faster than the clock.
+        let excess = buf.len().saturating_sub(samples + MAX_LATENCY);
+        if excess > 0 {
+            buf.drain(..excess);
+        }
+
+        // A short sound that never fills a block and a cushion is mixed once nothing more comes.
+        if !backlog.primed {
+            let waiting = !buf.is_empty() && buf.len() == backlog.left;
+            backlog.waited = if waiting { backlog.waited + samples } else { 0 };
+            backlog.primed = buf.len() >= samples + CUSHION || backlog.waited >= samples + CUSHION;
+        }
+        if backlog.stretch != 0 && backlog.primed && buf.len() >= samples + 2 * CHANNELS as usize {
+            stretch_block(&mut buf, samples / CHANNELS as usize, backlog.stretch);
+        }
+
+        let take = if backlog.primed { buf.len().min(samples) } else { 0 };
+        // Ran dry: it waits for a cushion again before going on.
+        backlog.primed &= take == samples;
+
+        // A block longer than an input can hold follows a stall of the mixer (a disk that did
+        // not answer): what is left is the newest sound, which goes at the block's end, in its
+        // time, instead of at the start where it would be seconds early.
+        let at = if samples > MAX_IN_TIME { samples - take } else { 0 };
+        for (slot, sample) in (at..).zip(buf.drain(..take)) {
+            out[slot] += sample;
+        }
+
+        // Once a second, give back the delay that was never needed, keeping a cushion.
+        backlog.least = backlog.least.min(buf.len());
+        backlog.mixed += samples;
+        if !backlog.primed {
+            // Nothing in hand between two sounds says nothing of the clock.
+            backlog.least = usize::MAX;
+            backlog.mixed = 0;
+            backlog.stretch = 0;
+        }
+        if backlog.mixed >= SAMPLE_RATE as usize * CHANNELS as usize {
+            let extra = if backlog.least > CUSHION + 2 * CUSHION {
+                backlog.least - CUSHION
+            } else {
+                0
+            };
+            let extra = extra - extra % CHANNELS as usize;
+            if extra > 0 {
+                buf.drain(..extra);
+            }
+            // The clocks of the device and the PC are never quite the same: what is in hand
+            // slowly runs out (a gap) or grows (a cut). One frame a block is 0.2 %, which is
+            // not heard.
+            backlog.stretch = match backlog.least {
+                least if least < CUSHION / 2 => 1,
+                least if extra == 0 && least > CUSHION + CUSHION / 2 => -1,
+                _ => 0,
+            };
+            backlog.least = usize::MAX;
+            backlog.mixed = 0;
+        }
+        backlog.left = buf.len();
+    }
+}
+
+/// Makes the first `frames - stretch` frames of `buf` be `frames`, so a device and the PC clock
+/// can be kept together without dropping or repeating whole blocks.
+fn stretch_block(buf: &mut VecDeque<f32>, frames: usize, stretch: isize) {
+    let from = frames.saturating_add_signed(-stretch);
+    if from == 0 || from == frames {
+        return;
+    }
+    let channels = CHANNELS as usize;
+    let available = buf.len() / channels;
+    if available < frames.max(from) {
+        return;
+    }
+    let block: Vec<f32> = (0..frames * channels)
+        .map(|i| {
+            let frame = i / channels;
+            let channel = i % channels;
+            let place = frame as f32 * from as f32 / frames as f32;
+            let base = place.floor() as usize;
+            let next = (base + 1).min(from - 1);
+            let fraction = place - place.floor();
+            buf[base * channels + channel] * (1.0 - fraction) + buf[next * channels + channel] * fraction
+        })
+        .collect();
+    buf.drain(..from * channels);
+    for sample in block.into_iter().rev() {
+        buf.push_front(sample);
     }
 }
 

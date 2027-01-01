@@ -114,6 +114,11 @@ export function App() {
   const [tab, setTab] = useState<"studio" | "settings">("studio");
   const [previewFrame, setPreviewFrame] = useState<PreviewFrame | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  // False until the frame listener is actually registered, so the first session cannot start
+  // and emit before anything is listening.
+  const [listenersReady, setListenersReady] = useState(false);
+  // When the last frame arrived, so a session that silently stopped is noticed.
+  const lastFrameAtRef = useRef(0);
   const [previewEnabled, setPreviewEnabled] = useState(true);
   const [previewPaused, setPreviewPaused] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(() => {
@@ -224,27 +229,50 @@ export function App() {
   }, [tab, settings.systemAudio, settings.microphone]);
 
   // ---- preview: a live thumbnail of the capture target ------------------------------
+  // The listeners are awaited before the first session is started (see `listenersReady`): a
+  // frame emitted while `listen` is still registering its handler is lost, which made the
+  // first frames — sometimes all of them, for a still screen — never reach the canvas.
   useEffect(() => {
     if (!isDesktop) return;
-    const unlisten = listen<PreviewFrame>("preview-frame", (event) => {
+    let disposed = false;
+    let off: (() => void) | null = null;
+    listen<PreviewFrame>("preview-frame", (event) => {
+      lastFrameAtRef.current = Date.now();
       setPreviewFrame(event.payload);
       setPreviewError(null);
-    });
+    })
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else off = unlisten;
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!disposed) setListenersReady(true);
+      });
     return () => {
-      unlisten.then((off) => off()).catch(() => {});
+      disposed = true;
+      if (off) off();
     };
   }, []);
 
   useEffect(() => {
     if (!isDesktop) return;
-    const unlisten = listen<string>("preview-error", (event) => setPreviewError(event.payload));
+    let disposed = false;
+    let off: (() => void) | null = null;
+    listen<string>("preview-error", (event) => setPreviewError(event.payload))
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else off = unlisten;
+      })
+      .catch(() => {});
     return () => {
-      unlisten.then((off) => off()).catch(() => {});
+      disposed = true;
+      if (off) off();
     };
   }, []);
 
   useEffect(() => {
-    if (!isDesktop) return;
+    if (!isDesktop || !listenersReady) return;
     const shouldRun =
       tab === "studio" && previewEnabled && !previewPaused && (!settings.target || settings.target !== "window" || settings.windowHandle !== 0);
 
@@ -254,6 +282,8 @@ export function App() {
     }
 
     let cancelled = false;
+    let timer: number | null = null;
+
     const start = async () => {
       try {
         await api.startPreview(
@@ -269,10 +299,32 @@ export function App() {
     };
     start();
 
+    // A preview session ends by itself when the captured window closes or the display layout
+    // changes, and while the studio is open nothing else would start it again: the canvas then
+    // stays on its last picture for good. Retry on a slow timer, and only when no frames have
+    // arrived recently, so a healthy session is left alone.
+    timer = window.setInterval(async () => {
+      if (cancelled) return;
+      try {
+        const running = await api.previewRunning();
+        if (cancelled) return;
+        const stale = Date.now() - lastFrameAtRef.current > 3000;
+        if (!running) {
+          await start();
+        } else if (stale) {
+          await api.stopPreview().catch(() => {});
+          await start();
+        }
+      } catch {
+        // A failed probe is not worth reporting: the error path above reports real failures.
+      }
+    }, 4000);
+
     return () => {
       cancelled = true;
+      if (timer !== null) window.clearInterval(timer);
     };
-  }, [tab, previewEnabled, previewPaused, settings.target, settings.monitorIndex, settings.windowHandle, settings.cursor]);
+  }, [tab, previewEnabled, previewPaused, settings.target, settings.monitorIndex, settings.windowHandle, settings.cursor, listenersReady]);
 
   // Stop the preview when the window goes away.
   useEffect(() => {
@@ -1029,36 +1081,49 @@ function PreviewDock({
 function PreviewCanvas({ frame }: { frame: PreviewFrame }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const latest = useRef<PreviewFrame | null>(null);
-  const busy = useRef(false);
+  const painting = useRef(false);
+  const painted = useRef<number>(-1);
 
   useEffect(() => {
     latest.current = frame;
-    if (busy.current) return;
 
+    // Paint whatever is newest, then loop again in case another frame landed while decoding.
+    // The previous version returned early when a paint was in flight, so any frame that arrived
+    // during a decode was lost and the canvas could stay stuck on an older image.
     const paint = async () => {
-      busy.current = true;
-      while (latest.current) {
-        const next = latest.current;
-        latest.current = null;
-        const image = new Image();
-        image.src = `data:image/jpeg;base64,${next.data}`;
-        try {
-          await image.decode();
-        } catch {
-          continue;
+      if (painting.current) return;
+      painting.current = true;
+      try {
+        while (latest.current) {
+          const next = latest.current;
+          latest.current = null;
+          if (next.timestamp === painted.current) continue;
+
+          const image = new Image();
+          image.src = `data:image/jpeg;base64,${next.data}`;
+          try {
+            await image.decode();
+          } catch {
+            // A truncated or malformed frame: skip it, the next one will paint.
+            continue;
+          }
+
+          const canvas = canvasRef.current;
+          if (!canvas) continue;
+          if (canvas.width !== next.width || canvas.height !== next.height) {
+            canvas.width = next.width;
+            canvas.height = next.height;
+          }
+          const ctx = canvas.getContext("2d", { alpha: false });
+          if (!ctx) continue;
+          ctx.drawImage(image, 0, 0);
+          painted.current = next.timestamp;
         }
-        const canvas = canvasRef.current;
-        if (!canvas) continue;
-        if (canvas.width !== next.width || canvas.height !== next.height) {
-          canvas.width = next.width;
-          canvas.height = next.height;
-        }
-        const ctx = canvas.getContext("2d");
-        if (!ctx) continue;
-        ctx.drawImage(image, 0, 0);
+      } finally {
+        painting.current = false;
       }
-      busy.current = false;
     };
+
     paint();
   }, [frame]);
 
