@@ -6,11 +6,11 @@
 //! Windows Graphics Capture only delivers a frame when the screen *changes*, and at whatever
 //! rate the compositor picks (~120 Hz when something moves, nothing at all on a still screen).
 //! Encoding at that rate would give a video with the wrong duration, so the capture callback
-//! here only stores the newest frame, and a separate pacer thread feeds the encoder at exactly
-//! the requested frame rate — repeating the last frame while the screen is still.
+//! here only stores the newest frame, and a separate pipeline thread feeds the encoder at
+//! exactly the requested frame rate — repeating the last frame while the screen is still.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ use crate::format::{
     CaptureTarget, MonitorInfo, RecordSettings, RecordStats, RecordingResult, WindowInfo,
 };
 
-/// How often the pacer checks for a stop while the screen is still.
+/// How often the pipeline checks for work while the screen is still.
 const TICK: Duration = Duration::from_millis(4);
 
 /// Enumerates the displays that can be recorded.
@@ -91,7 +91,7 @@ pub fn list_windows() -> Vec<WindowInfo> {
         .collect()
 }
 
-/// State shared between the capture callback, the pacer and the audio pump.
+/// State shared between the capture callback, the pipeline thread and the UI.
 struct Shared {
     /// The newest captured frame, waiting to be encoded.
     latest: Mutex<Option<FrameBuffer>>,
@@ -100,9 +100,9 @@ struct Shared {
     height: AtomicU64,
     /// Frames handed to the encoder.
     encoded: AtomicU64,
-    /// Frames the pacer had to skip because the machine fell behind.
+    /// Frames the pipeline had to skip because the machine fell behind.
     dropped: AtomicU64,
-    /// Set while a recording is running; the pacer and audio pump stop when it clears.
+    /// Set while a recording is running; the pipeline stops when it clears.
     running: AtomicBool,
     /// Smoothed peak of the audio being recorded, for the UI meter (0..1).
     audio_peak: AtomicU64,
@@ -164,8 +164,7 @@ struct FrameBuffer {
 pub struct Recorder {
     control: Option<CaptureControl<Handler, String>>,
     audio: Option<AudioCapture>,
-    audio_pump: Option<JoinHandle<()>>,
-    pacer: Option<JoinHandle<()>>,
+    pipeline: Option<JoinHandle<()>>,
     encoder: Arc<Mutex<Option<VideoEncoder>>>,
     shared: Arc<Shared>,
     output_path: String,
@@ -190,16 +189,18 @@ impl Recorder {
         let shared = Arc::new(Shared::new());
         let encoder: Arc<Mutex<Option<VideoEncoder>>> = Arc::new(Mutex::new(None));
 
-        // ---- audio: WASAPI thread -> channel -> pump into the encoder --------------------
+        // ---- audio: WASAPI thread -> bounded channel -> the pipeline thread ---------------
         let wants_audio = settings.system_audio || settings.microphone;
         let mut audio: Option<AudioCapture> = None;
-        let mut audio_pump: Option<JoinHandle<()>> = None;
+        let mut audio_rx: Option<Receiver<Vec<i16>>> = None;
 
         if wants_audio {
-            let (tx, rx): (Sender<Vec<i16>>, Receiver<Vec<i16>>) = mpsc::channel();
+            // 512 blocks of 10 ms = ~5 s of slack. A full channel blocks the capture thread,
+            // which is the back-pressure that keeps audio in step with the video clock.
+            let (tx, rx) = mpsc::sync_channel::<Vec<i16>>(512);
             match AudioCapture::start(settings.system_audio, settings.microphone, tx) {
                 Ok(capture) => {
-                    audio_pump = Some(spawn_audio_pump(rx, encoder.clone(), shared.clone()));
+                    audio_rx = Some(rx);
                     audio = Some(capture);
                 }
                 Err(e) => eprintln!("[vidst] audio disabled: {e}"),
@@ -236,15 +237,21 @@ impl Recorder {
         let control = Handler::start_free_threaded(capture_settings)
             .map_err(|e| format!("could not start capture: {e}"))?;
 
-        // ---- pacer: owns the encoder and the frame clock ---------------------------------
-        let pacer = spawn_pacer(settings.clone(), fps, encoder.clone(), shared.clone());
+        // ---- pipeline: owns the encoder, the frame clock and the audio stream ------------
+        let pipeline = spawn_pipeline(
+            settings.clone(),
+            fps,
+            encoder.clone(),
+            shared.clone(),
+            audio_rx,
+        );
 
         // Wait briefly for the first frame, so a broken capture surfaces in the UI instead of
         // silently producing an empty file.
         let deadline = Instant::now() + Duration::from_secs(5);
         while shared.video_size().0 == 0 && Instant::now() < deadline {
             if let Some(failure) = shared.failure.lock().clone() {
-                stop_threads(Some(control), audio, audio_pump, pacer, encoder.clone(), &shared);
+                stop_threads(Some(control), audio, pipeline, encoder.clone(), &shared);
                 return Err(failure);
             }
             thread::sleep(Duration::from_millis(25));
@@ -256,15 +263,14 @@ impl Recorder {
                  minimized, or blocked by Windows"
                     .to_string()
             });
-            stop_threads(Some(control), audio, audio_pump, pacer, encoder.clone(), &shared);
+            stop_threads(Some(control), audio, pipeline, encoder.clone(), &shared);
             return Err(failure);
         }
 
         Ok(Self {
             control: Some(control),
             audio,
-            audio_pump,
-            pacer: Some(pacer),
+            pipeline: Some(pipeline),
             encoder,
             shared,
             output_path: settings.output_path,
@@ -302,17 +308,15 @@ impl Recorder {
         if let Some(control) = self.control.take() {
             let _ = control.stop();
         }
-        // 2. Stop audio capture, which closes the PCM channel and ends the pump thread.
+        // 2. Stop audio capture so nothing else is queued.
         if let Some(mut audio) = self.audio.take() {
             audio.stop();
         }
-        if let Some(thread) = self.audio_pump.take() {
+        // 3. End the pipeline thread, which releases the encoder.
+        if let Some(thread) = self.pipeline.take() {
             let _ = thread.join();
         }
-        if let Some(thread) = self.pacer.take() {
-            let _ = thread.join();
-        }
-        // 3. Finish the encoder: this drains both streams and finalises the MP4.
+        // 4. Finish the encoder: this drains both streams and finalises the MP4.
         let encoder = self.encoder.lock().take();
         if let Some(encoder) = encoder {
             encoder
@@ -348,10 +352,7 @@ impl Drop for Recorder {
         if let Some(mut audio) = self.audio.take() {
             audio.stop();
         }
-        if let Some(thread) = self.audio_pump.take() {
-            let _ = thread.join();
-        }
-        if let Some(thread) = self.pacer.take() {
+        if let Some(thread) = self.pipeline.take() {
             let _ = thread.join();
         }
         if let Some(encoder) = self.encoder.lock().take() {
@@ -364,8 +365,7 @@ impl Drop for Recorder {
 fn stop_threads(
     control: Option<CaptureControl<Handler, String>>,
     audio: Option<AudioCapture>,
-    audio_pump: Option<JoinHandle<()>>,
-    pacer: JoinHandle<()>,
+    pipeline: JoinHandle<()>,
     encoder: Arc<Mutex<Option<VideoEncoder>>>,
     shared: &Shared,
 ) {
@@ -376,10 +376,7 @@ fn stop_threads(
     if let Some(mut audio) = audio {
         audio.stop();
     }
-    if let Some(thread) = audio_pump {
-        let _ = thread.join();
-    }
-    let _ = pacer.join();
+    let _ = pipeline.join();
     if let Some(encoder) = encoder.lock().take() {
         let _ = encoder.finish();
     }
@@ -530,12 +527,16 @@ fn even(value: u32) -> u32 {
     (value / 2) * 2
 }
 
-/// Builds the H.264 + AAC encoder and feeds it at the requested frame rate.
-fn spawn_pacer(
+/// Owns the encoder and feeds it at the requested frame rate, draining audio in-between.
+///
+/// Timestamps are in 100 ns ticks relative to the first frame: Media Foundation drops frames
+/// whose timestamps go backwards or repeat, so a still screen must still advance the clock.
+fn spawn_pipeline(
     settings: RecordSettings,
     fps: u32,
     encoder: Arc<Mutex<Option<VideoEncoder>>>,
     shared: Arc<Shared>,
+    audio: Option<Receiver<Vec<i16>>>,
 ) -> JoinHandle<()> {
     let fps = fps.max(1);
     thread::spawn(move || {
@@ -549,12 +550,16 @@ fn spawn_pacer(
             }
         }
 
-        let frame_duration = Duration::from_millis(1000 / fps as u64);
-        let mut last_sent = Instant::now();
+        let frame_period = Duration::from_millis(1000 / fps as u64);
+        // One frame step in 100 ns ticks, rounded so the clock never drifts.
+        let ticks_per_frame = (10_000_000 / fps as u64).max(1);
+        let mut last_frame_at = Instant::now();
+        let mut frame_ticks = 0u64;
         let mut last_frame: Option<FrameBuffer> = None;
 
-        // Keep the encoder locked for the whole run: audio goes through the other stream, and
-        // holding it means a frame and its timestamp are never interleaved.
+        // The encoder lives on this thread for the whole recording, so video and audio never
+        // race for it. The mutex stays held until the recording ends, which is safe because no
+        // other thread ever waits on it while running.
         let mut guard = encoder.lock();
         let Some(encoder) = guard.as_mut() else {
             return;
@@ -565,18 +570,53 @@ fn spawn_pacer(
                 return;
             }
 
-            let elapsed = last_sent.elapsed();
-            if elapsed < frame_duration {
-                thread::sleep(TICK.min(frame_duration - elapsed));
+            // ---- audio: drain whatever is queued, then let the frame clock run ------------
+            if let Some(rx) = audio.as_ref() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(samples) if !samples.is_empty() => {
+                            // Interleaved 16-bit little-endian, exactly what the encoder wants.
+                            let mut bytes = Vec::with_capacity(samples.len() * 2);
+                            let mut peak = 0.0f32;
+                            let mut energy = 0.0f32;
+                            for sample in &samples {
+                                bytes.extend_from_slice(&sample.to_le_bytes());
+                                let level = *sample as f32 / i16::MAX as f32;
+                                energy += level * level;
+                                if level.abs() > peak {
+                                    peak = level.abs();
+                                }
+                            }
+                            let rms = (energy / samples.len() as f32).sqrt();
+                            let previous = shared.peak();
+                            shared.set_peak(previous * 0.8 + rms.min(0.75) * 0.2);
+
+                            if let Err(e) = encoder.send_audio_buffer(&bytes, 0) {
+                                shared.fail(format!("the encoder rejected audio: {e}"));
+                                return;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Disconnected) => break,
+                    }
+                }
+            }
+
+            // ---- video: one frame every 1/fps, repeating the newest capture --------------
+            let elapsed = last_frame_at.elapsed();
+            if elapsed < frame_period {
+                thread::sleep(TICK.min(frame_period - elapsed));
                 continue;
             }
 
             // A stalled machine skips the frames that are already late rather than bursting.
-            let late = (elapsed.as_millis() / frame_duration.as_millis().max(1)) as u64;
+            let late = (elapsed.as_millis() / frame_period.as_millis().max(1)) as u64;
             if late > 1 {
                 shared.dropped.fetch_add(late - 1, Ordering::Relaxed);
+                frame_ticks += (late - 1) * ticks_per_frame;
             }
-            last_sent = Instant::now();
+            last_frame_at = Instant::now();
 
             if let Some(frame) = shared.latest.lock().take() {
                 last_frame = Some(frame);
@@ -585,9 +625,10 @@ fn spawn_pacer(
                 continue;
             };
 
-            match encoder.send_frame_buffer(&frame.pixels, 0) {
+            match encoder.send_frame_buffer(&frame.pixels, frame_ticks as i64) {
                 Ok(()) => {
                     shared.encoded.fetch_add(1, Ordering::Relaxed);
+                    frame_ticks += ticks_per_frame;
                 }
                 Err(e) => {
                     shared.fail(format!("the encoder rejected a frame: {e}"));
@@ -637,43 +678,4 @@ fn create_encoder(
         &settings.output_path,
     )
     .map_err(|e| format!("could not open the encoder: {e}"))
-}
-
-/// Reads 16-bit PCM chunks from the audio capture thread and feeds them to the encoder.
-fn spawn_audio_pump(
-    rx: Receiver<Vec<i16>>,
-    encoder: Arc<Mutex<Option<VideoEncoder>>>,
-    shared: Arc<Shared>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
-        while shared.is_running() && shared.failure.lock().is_none() {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(samples) if !samples.is_empty() => {
-                    // Interleaved 16-bit little-endian, exactly what the encoder expects.
-                    let mut bytes = Vec::with_capacity(samples.len() * 2);
-                    let mut peak = 0.0f32;
-                    for sample in &samples {
-                        bytes.extend_from_slice(&sample.to_le_bytes());
-                        let level = (*sample as f32 / i16::MAX as f32).abs();
-                        if level > peak {
-                            peak = level;
-                        }
-                    }
-                    // Smooth the meter so the UI bar does not flicker.
-                    let previous = shared.peak();
-                    shared.set_peak((previous * 0.75).max(peak * 0.95));
-
-                    let mut guard = encoder.lock();
-                    if let Some(encoder) = guard.as_mut() {
-                        if encoder.send_audio_buffer(&bytes, 0).is_err() {
-                            return;
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-    })
 }

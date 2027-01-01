@@ -1,15 +1,17 @@
 //! WASAPI capture of the system output (loopback) and the default microphone.
 //!
-//! Every enabled source is opened in shared mode with automatic format conversion to
-//! 48 kHz stereo 32-bit float, then mixed down to interleaved stereo 16-bit PCM, which is
-//! what the Media Foundation AAC encoder wants.
+//! Every enabled source opens in shared mode with automatic format conversion to 48 kHz stereo
+//! 32-bit float, and the blocks are mixed down to interleaved stereo 16-bit PCM — the format
+//! the Media Foundation AAC encoder in `windows-capture` takes.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use std::sync::mpsc::TrySendError;
 
 use wasapi::{AudioClient, Direction, DeviceEnumerator, SampleType, StreamMode, WaveFormat};
 
@@ -19,10 +21,14 @@ use crate::format::AudioDeviceInfo;
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Channels in the mixed output.
 pub const CHANNELS: u16 = 2;
-/// Frames in one mixing block (10 ms).
+/// Frames in one mixing block (10 ms), which is also the granularity the encoder receives.
 const BLOCK_FRAMES: usize = SAMPLE_RATE as usize / 100;
-/// Samples in one mixing block.
+/// Samples per mixing block (frames × channels).
 const BLOCK_SAMPLES: usize = BLOCK_FRAMES * CHANNELS as usize;
+/// How long a source may deliver nothing before silence is manufactured for it. A loopback
+/// endpoint sends nothing at all while the desktop is quiet, which would otherwise stall the
+/// mix and (because the encoder stamps audio by sample count) pull the sound out of step.
+const SILENCE_AFTER: Duration = Duration::from_millis(40);
 
 /// Which endpoint a source reads from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +50,7 @@ pub fn list_input_devices() -> Vec<AudioDeviceInfo> {
 }
 
 fn list_devices(direction: Direction) -> Vec<AudioDeviceInfo> {
-    // COM is per-thread; keep the enumeration off the UI/main thread.
+    // COM is per-thread, so keep enumeration off the caller's thread.
     thread::spawn(move || -> Vec<AudioDeviceInfo> {
         let _ = wasapi::initialize_mta();
         let Ok(enumerator) = DeviceEnumerator::new() else {
@@ -82,9 +88,9 @@ pub struct AudioCapture {
 }
 
 impl AudioCapture {
-    /// Starts one capture thread for every enabled source. `sink` receives interleaved
-    /// stereo 16-bit PCM chunks at [`SAMPLE_RATE`].
-    pub fn start(system: bool, microphone: bool, sink: Sender<Vec<i16>>) -> Result<Self, String> {
+    /// Starts one capture thread for every enabled source. `sink` receives interleaved stereo
+    /// 16-bit PCM blocks of exactly 10 ms at [`SAMPLE_RATE`].
+    pub fn start(system: bool, microphone: bool, sink: SyncSender<Vec<i16>>) -> Result<Self, String> {
         if !system && !microphone {
             return Err("no audio source enabled".into());
         }
@@ -96,7 +102,10 @@ impl AudioCapture {
                 let _ = wasapi::initialize_mta();
                 let mut sources: Vec<Speaker> = Vec::new();
 
-                for (enabled, kind) in [(system, SourceKind::System), (microphone, SourceKind::Microphone)] {
+                for (enabled, kind) in [
+                    (system, SourceKind::System),
+                    (microphone, SourceKind::Microphone),
+                ] {
                     if !enabled {
                         continue;
                     }
@@ -116,15 +125,10 @@ impl AudioCapture {
                         source.drain();
                     }
 
-                    // How many whole blocks are ready. Sources that are ahead are drained
-                    // first; the ones that are behind are padded with silence so that the
-                    // mix never falls out of step with the video clock.
-                    let blocks = sources
-                        .iter()
-                        .map(Speaker::ready_blocks)
-                        .max()
-                        .unwrap_or(0)
-                        .min(8);
+                    // Every source produces whole 10 ms blocks. A quiet loopback produces
+                    // none, so silence is filled in for it: audio must keep pace with video.
+                    let blocks = sources.iter().map(Speaker::ready_blocks).max().unwrap_or(0);
+                    let blocks = blocks.min(8);
 
                     if blocks == 0 {
                         // Nothing ready yet: wait instead of spinning.
@@ -135,13 +139,33 @@ impl AudioCapture {
                                 let _ = source.event.wait_for_event(10);
                             }
                         }
+                        // After a while without data, top the sources up with silence so the
+                        // loop keeps producing blocks at real time.
+                        if sources.iter().all(|s| s.quiet_for() >= SILENCE_AFTER) {
+                            for source in sources.iter_mut() {
+                                source.push_silence();
+                            }
+                        }
                         continue;
                     }
 
                     for _ in 0..blocks {
-                        let pcm = mix_block(&mut sources);
-                        if sink.send(pcm).is_err() {
-                            return;
+                        let mut block = mix_block(&mut sources);
+                        // The channel is bounded: when the encoder is behind this waits instead
+                        // of dropping audio, which would pull the sound ahead of the video.
+                        // It gives up as soon as the recording stops, so shutdown never hangs.
+                        loop {
+                            match sink.try_send(block) {
+                                Ok(()) => break,
+                                Err(TrySendError::Full(returned)) => {
+                                    if stop.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    block = returned;
+                                    thread::sleep(Duration::from_millis(1));
+                                }
+                                Err(TrySendError::Disconnected(_)) => return,
+                            }
                         }
                     }
                 }
@@ -175,9 +199,11 @@ struct Speaker {
     client: AudioClient,
     capture: wasapi::AudioCaptureClient,
     event: wasapi::Handle,
+    /// Raw bytes read from the device, waiting to be turned into floats.
     raw: VecDeque<u8>,
+    /// Float samples waiting to be mixed, in interleaved stereo.
     pending: VecDeque<f32>,
-    /// When the endpoint last delivered real data (or was last padded).
+    /// When this source last delivered real data.
     last_data: Instant,
 }
 
@@ -257,26 +283,29 @@ impl Speaker {
         }
     }
 
-    /// Whole 10 ms blocks ready to be mixed.
+    /// Whole 10 ms blocks ready to hand over.
     fn ready_blocks(&self) -> usize {
         self.pending.len() / BLOCK_SAMPLES
     }
 
-    /// Pops one block, padding with silence when the endpoint is behind.
+    /// How long this source has been without data.
+    fn quiet_for(&self) -> Duration {
+        self.last_data.elapsed()
+    }
+
+    /// Adds one block of silence, for a source that is not producing anything.
+    fn push_silence(&mut self) {
+        for _ in 0..BLOCK_SAMPLES {
+            self.pending.push_back(0.0);
+        }
+        self.last_data = Instant::now();
+    }
+
+    /// Pops one block, padded with silence when the endpoint is behind.
     fn take_block(&mut self) -> Vec<f32> {
         let take = BLOCK_SAMPLES.min(self.pending.len());
         let mut block: Vec<f32> = self.pending.drain(..take).collect();
-        if block.len() < BLOCK_SAMPLES {
-            // A loopback endpoint sends nothing at all while the desktop is silent. Filling
-            // the gap with silence keeps audio and video in step and gives the AAC encoder a
-            // continuous stream.
-            if self.kind == SourceKind::System && self.last_data.elapsed() >= Duration::from_millis(40)
-            {
-                block.resize(BLOCK_SAMPLES, 0.0);
-            } else {
-                block.resize(BLOCK_SAMPLES, 0.0);
-            }
-        }
+        block.resize(BLOCK_SAMPLES, 0.0);
         block
     }
 }
@@ -298,7 +327,7 @@ fn mix_block(sources: &mut [Speaker]) -> Vec<i16> {
         }
     }
 
-    // Two loud sources can add up past full scale; clip instead of wrapping around.
+    // Two loud sources can add up past full scale; clip instead of letting it wrap around.
     mix.iter()
         .map(|s| (s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
         .collect()
