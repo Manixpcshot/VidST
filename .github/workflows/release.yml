@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (e.g. 1.0.1). Defaults to the version in tauri.conf.json"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Windows build and release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: version
+        shell: bash
+        run: |
+          CONFIG_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          VERSION="${{ github.event.inputs.version || '' }}"
+          if [ -z "$VERSION" ]; then VERSION="$CONFIG_VERSION"; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building VidST v$VERSION"
+
+      - name: Check if release already exists
+        id: existing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "v${{ steps.version.outputs.version }}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release v${{ steps.version.outputs.version }} already exists — skipping."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node
+        if: steps.existing.outputs.exists == 'false'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Set up Rust
+        if: steps.existing.outputs.exists == 'false'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        if: steps.existing.outputs.exists == 'false'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install front-end dependencies
+        if: steps.existing.outputs.exists == 'false'
+        run: npm ci
+
+      - name: Build, sign and publish
+        if: steps.existing.outputs.exists == 'false'
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v${{ steps.version.outputs.version }}
+          releaseName: "VidST v${{ steps.version.outputs.version }}"
+          releaseBody: |
+            ## VidST v${{ steps.version.outputs.version }}
+
+            Windows installers are attached below. Existing installs update themselves
+            from this release the next time VidST starts.
+
+            - `VidST_..._x64-setup.exe` — Windows installer
+            - `latest.json` — update manifest read by the built-in updater
+          releaseDraft: false
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc --bundles nsis
+
+      - name: Collect update manifest
+        if: steps.existing.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="v${{ steps.version.outputs.version }}"
+          echo "Release assets:"
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name'
+
+          # tauri-action uploads latest.json when createUpdaterArtifacts is on. If it did not,
+          # build the manifest ourselves from the .sig produced next to the installer.
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx 'latest.json'; then
+            echo "latest.json already attached by tauri-action."
+            exit 0
+          fi
+
+          SIG_FILE=$(ls src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe.sig | head -n1)
+          EXE_FILE="${SIG_FILE%.sig}"
+          EXE_NAME=$(basename "$EXE_FILE")
+          SIGNATURE=$(cat "$SIG_FILE")
+
+          python - <<PY
+          import json, os
+          manifest = {
+              "version": "v${{ steps.version.outputs.version }}",
+              "notes": "VidST v${{ steps.version.outputs.version }}",
+              "pub_date": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": {
+                  "windows-x86_64": {
+                      "signature": """$SIGNATURE""",
+                      "url": "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$EXE_NAME",
+                  }
+              },
+          }
+          open("latest.json", "w").write(json.dumps(manifest, indent=2))
+          PY
+
+          gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          echo "Uploaded latest.json"
