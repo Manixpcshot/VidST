@@ -46,6 +46,20 @@ recording. Three threads keep that separate:
    so silence is manufactured after 40 ms — otherwise the AAC encoder, which stamps audio by
    the number of samples it has received, would let the sound drift ahead of the video.
 
+Two details of the buffer path are easy to get wrong and both corrupt the file:
+
+- The encoder has to be created with **exactly** the size the buffers will have. Media
+  Foundation rejects a sample whose size differs from the configured stream (`E_INVALIDARG`)
+  and leaves a container no player can open, so the encoder is built after the first frame has
+  fixed the size — never with a guessed one.
+- `send_frame_buffer` expects **bottom-up** rows. Media Foundation reads a buffer with no
+  explicit stride as bottom-up, so the top-down rows a capture delivers must be written in
+  reverse order, otherwise the recording plays upside down.
+
+Audio is handed over one 10 ms block at a time rather than in whatever bursts the endpoint
+produces, because the encoder stamps audio by sample count: a backlog submitted in one go lands
+far earlier than it belongs and slides the mix out of step with the picture.
+
 Other decisions worth knowing:
 
 - `UnsupportedOptionPolicy::Skip` is set on the capture session. Removing the capture border
